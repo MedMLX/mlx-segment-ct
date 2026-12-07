@@ -28,6 +28,7 @@ from mlx_segment_ct._types import (
     Modality,
     ModelId,
     PatchCoordinates,
+    Precision,
     PublishedDetails,
     Restoration,
     RollingMetrics,
@@ -83,6 +84,7 @@ CHECKPOINTS: dict[str, Checkpoint] = {
     "mlx-segment-ctmr": "NV-Segment-CTMR",
 }
 RESTORATIONS = ("scores", "bundle")
+PRECISIONS: tuple[Precision, ...] = ("float32", "fast-fp32", "fast-fp16")
 AUTOMATIC_WEIGHTS = "automatic.safetensors"
 CORRECTION_WEIGHTS = "correction.safetensors"
 SOURCE_REVISION = "f9f5f51b589e5dc9c23c453cf5138398e4084056"
@@ -116,6 +118,7 @@ def run(
     interactive: bool = False,
     overwrite: bool = False,
     modality: Modality | None = None,
+    precision: Precision = "float32",
     restoration: Restoration = "scores",
 ) -> RunResult:
     """Segment a CT or MRI NIfTI with automatic classes or one object's point prompts.
@@ -209,6 +212,10 @@ def run(
         raise InvalidInputError(
             f"NV-Segment-CT restoration must be one of {', '.join(RESTORATIONS)}"
         )
+    if precision not in PRECISIONS:
+        raise InvalidInputError(
+            f"NV-Segment-CT precision must be one of {', '.join(PRECISIONS)}"
+        )
     rules = label_rules(checkpoint)
     if modality is not None and not isinstance(cast("object", modality), str):
         raise InvalidInputError("NV-Segment-CT modality must be a string")
@@ -255,6 +262,7 @@ def run(
         point_start,
         started,
         modality,
+        precision=precision,
         restoration=restoration,
     )
 
@@ -280,6 +288,7 @@ def _infer_and_publish(
     started: float,
     modality: str | None = None,
     *,
+    precision: Precision = "float32",
     restoration: str = "scores",
 ) -> RunResult:
     """Run the planned request on MLX and publish the mask; see ``run`` for the contract."""
@@ -306,11 +315,13 @@ def _infer_and_publish(
                     plan,
                     previous_file=previous_file,
                     point_start=point_start,
+                    precision=precision,
                     restoration=restoration,
                 )
             else:
                 details = _segment(
                     mx, weights_dir, image_file, destination, plan, modality,
+                    precision=precision,
                     restoration=restoration,
                 )
             mx.synchronize()
@@ -324,7 +335,7 @@ def _infer_and_publish(
         backend="mlx",
         mlx_version=version("mlx"),
         mlx_default_device=mlx_default_device_name(mx),
-        precision="float32",
+        precision=precision,
         source_revision=SOURCE_REVISION,
         mlx_peak_memory_bytes=peak_memory,
         elapsed_seconds=round(time.perf_counter() - started, 6),
@@ -414,6 +425,7 @@ def _interactive(
     *,
     previous_file: Path | None = None,
     point_start: int = 0,
+    precision: Precision = "float32",
     restoration: str = "scores",
 ) -> Details:
     """Run click-conditioned inference and publish its restored segmentation."""
@@ -444,10 +456,18 @@ def _interactive(
     automatic = None
     joint = None
     try:
-        point = PointModel(weights, mx=mx)
+        point = (
+            PointModel(weights, mx=mx)
+            if precision == "float32"
+            else PointModel(weights, mx=mx, precision=precision)
+        )
         if prompt.uses_automatic:
             assert prompt.class_label is not None
-            automatic = AutomaticModel(weights, (prompt.class_label,), mx=mx)
+            automatic = (
+                AutomaticModel(weights, (prompt.class_label,), mx=mx)
+                if precision == "float32"
+                else AutomaticModel(weights, (prompt.class_label,), mx=mx, precision=precision)
+            )
             joint = SharedPointAutomatic(point, automatic)
     except RuntimeError as exc:
         raise ModelExecutionError(f"{_NETWORK_FAILURE}: {exc}") from exc
@@ -540,6 +560,7 @@ def _segment(
     plan: Prompt,
     modality: str | None = None,
     *,
+    precision: Precision = "float32",
     restoration: str = "scores",
 ) -> Details:
     """Bundle automatic inference with bounded FP32 accumulation.
@@ -565,7 +586,11 @@ def _segment(
     class_ids = class_ids_for_prompt(label_ids, rules, modality)
     weights = load_weights(mx, weights_dir / AUTOMATIC_WEIGHTS, required_shapes())
     try:
-        model = AutomaticModel(weights, class_ids, mx=mx)
+        model = (
+            AutomaticModel(weights, class_ids, mx=mx)
+            if precision == "float32"
+            else AutomaticModel(weights, class_ids, mx=mx, precision=precision)
+        )
     except RuntimeError as exc:
         raise ModelExecutionError(f"{_NETWORK_FAILURE}: {exc}") from exc
     volume, affine = load_volume(image_file)

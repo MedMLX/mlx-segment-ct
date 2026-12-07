@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
 import pytest
@@ -152,3 +152,33 @@ def test_shared_encoder_preserves_both_decoder_logits(mx: MlxRuntime) -> None:
     automatic.weights = different
     with pytest.raises(ValueError, match="identical encoder arrays"):
         SharedPointAutomatic(point, automatic)
+
+
+@pytest.mark.parametrize("precision", ["fast-fp32", "fast-fp16"])
+def test_fast_precisions_return_finite_fp32_logits(
+    precision: Literal["fast-fp32", "fast-fp16"], mx: MlxRuntime
+) -> None:
+    """Fast NAX precisions return finite float32 logits for automatic and point models."""
+    auto_data, auto_weights = fixture_weights("full_automatic", mx)
+    auto_out = AutomaticModel(
+        auto_weights, auto_data["class_ids"].tolist(), mx=mx, precision=precision
+    )(native(mx, auto_data["image"]))
+    mx.eval(auto_out)
+    assert auto_out.dtype == mx.float32
+    auto_host = cast("HostArray", np.asarray(auto_out))
+    assert np.isfinite(auto_host).all()
+    atol = 0.25 if precision == "fast-fp16" else 5e-2
+    np.testing.assert_allclose(auto_host, auto_data["output"], rtol=0, atol=atol)
+
+    point_data, point_weights = fixture_weights("full_point", mx)
+    point_out = PointModel(point_weights, mx=mx, precision=precision)(
+        native(mx, point_data["image"]),
+        native(mx, point_data["positions"]),
+        native(mx, point_data["codes"]),
+        int(point_data["target"]),
+    )
+    mx.eval(point_out)
+    assert point_out.dtype == mx.float32
+    point_host = cast("HostArray", np.asarray(point_out))
+    assert np.isfinite(point_host).all()
+    np.testing.assert_allclose(point_host, point_data["output"], rtol=0, atol=atol)

@@ -6,16 +6,24 @@ from collections.abc import Iterator, Mapping, Sequence
 from math import prod
 from typing import TYPE_CHECKING, Literal, cast
 
+from medmlx_core.group_norm import group_norm_affine, native_group_norm_eligible
+from medmlx_core.nax_conv import (
+    PackActivation,
+    PackedWeightCache,
+    nax_available,
+    nax_conv3d,
+    nax_conv3d_beneficial,
+    pack_weight,
+)
+from medmlx_core.precision import Float32Operators
 from medmlx_core.typing import MlxRuntime
 
-from mlx_segment_ct._types import ArrayValue
+from mlx_segment_ct._types import ArrayValue, Precision
 
 if TYPE_CHECKING:
     from mlx.core import array
 
     from mlx_segment_ct._types import ArrayBoundary
-
-from medmlx_core.precision import Float32Operators
 
 from mlx_segment_ct.activations import Gelu
 from mlx_segment_ct.instance_norm import InstanceNorm
@@ -34,11 +42,25 @@ class FeatureModel:
     decoder or ``up_layers`` for the point decoder.
     """
 
-    def __init__(self, weights: Mapping[str, array], *, mx: MlxRuntime, branch: str):
+    def __init__(
+        self,
+        weights: Mapping[str, array],
+        *,
+        mx: MlxRuntime,
+        branch: str,
+        precision: Precision = "float32",
+    ):
         """Initialize the native shared feature graph and its selected branch."""
+        if precision not in ("float32", "fast-fp32", "fast-fp16"):
+            raise ValueError(f"Unknown VISTA3D precision {precision!r}")
         self.weights = weights
         self.mx = mx
         self.branch = branch
+        self.precision: Precision = precision
+        self._use_nax = precision != "float32" and nax_available(mx)
+        self._packed_cache = PackedWeightCache()
+        self._fp16_packed: dict[str, tuple[array, array]] = {}
+        self._zero_biases: dict[int, array] = {}
         self.upsamples = {
             stage: AutomaticUpsample(
                 weights[f"image_encoder.{branch}.{stage}.upsample.deconv.weight"], mx=mx
@@ -49,6 +71,58 @@ class FeatureModel:
         self.instance_norm = InstanceNorm(mx)
         self.gelu = Gelu(mx)
         self.projections = Projections(mx)
+
+    def _zero_bias(self, channels: int) -> array:
+        bias = self._zero_biases.get(channels)
+        if bias is None:
+            bias = self.mx.zeros((channels,), dtype=self.mx.float32)
+            self._zero_biases[channels] = bias
+        return bias
+
+    def _nax_conv(
+        self,
+        x: array,
+        prefix: str,
+        *,
+        affine: array | None = None,
+        activation: PackActivation = "none",
+        residual: array | None = None,
+        cast_output_fp32: bool = True,
+    ) -> array:
+        weight = self.weights[f"{prefix}.weight"]
+        bias = self.weights.get(f"{prefix}.bias")
+        if bias is None:
+            bias = self._zero_bias(int(weight.shape[0]))
+        if self.precision == "fast-fp16":
+            x_in = x if x.dtype == self.mx.float16 else x.astype(self.mx.float16)
+            cached = self._fp16_packed.get(prefix)
+            if cached is not None and cached[0] is weight:
+                packed = cached[1]
+            else:
+                packed = pack_weight(weight.astype(self.mx.float16), self.mx, layout="ncdhw")
+                self._fp16_packed[prefix] = (weight, packed)
+            out = nax_conv3d(
+                x_in,
+                packed,
+                bias,
+                layout="ncdhw",
+                affine=affine,
+                activation=activation,
+                residual=residual,
+                mx=self.mx,
+            )
+            return out.astype(self.mx.float32) if cast_output_fp32 else out
+        packed = self._packed_cache.get(weight, layout="ncdhw", mx=self.mx)
+        return nax_conv3d(
+            x,
+            packed,
+            bias,
+            layout="ncdhw",
+            affine=affine,
+            activation=activation,
+            residual=residual,
+            mx=self.mx,
+        )
 
     def validate_image(self, image: ArrayValue) -> None:
         """Raise ``ValueError`` unless ``image`` is one float32 ``(1, 1, D, H, W)`` volume.
@@ -105,6 +179,45 @@ class FeatureModel:
 
     def residual(self, x: array, prefix: str) -> array:
         """Pre-activation residual block: (InstanceNorm, ReLU, conv) twice, added to ``x``."""
+        if self._use_nax:
+            channels = int(x.shape[1])
+            spatial = (int(x.shape[2]), int(x.shape[3]), int(x.shape[4]))
+            dtype_bits = 16 if self.precision == "fast-fp16" else 32
+            if native_group_norm_eligible(x, channels) and nax_conv3d_beneficial(
+                spatial, channels, channels, fused=True, dtype_bits=dtype_bits
+            ):
+                x_contig = self.mx.contiguous(x)
+                affine1 = group_norm_affine(
+                    x_contig,
+                    self.weights[f"{prefix}.norm1.weight"],
+                    self.weights[f"{prefix}.norm1.bias"],
+                    groups=channels,
+                    eps=1e-5,
+                    mx=self.mx,
+                )
+                y = self._nax_conv(
+                    x_contig,
+                    f"{prefix}.conv1",
+                    affine=affine1,
+                    activation="relu",
+                    cast_output_fp32=False,
+                )
+                affine2 = group_norm_affine(
+                    y,
+                    self.weights[f"{prefix}.norm2.weight"],
+                    self.weights[f"{prefix}.norm2.bias"],
+                    groups=channels,
+                    eps=1e-5,
+                    mx=self.mx,
+                )
+                return self._nax_conv(
+                    y,
+                    f"{prefix}.conv2",
+                    affine=affine2,
+                    activation="relu",
+                    residual=x_contig,
+                    cast_output_fp32=True,
+                )
         y = self.conv(self.norm(x, f"{prefix}.norm1", activation="relu"), f"{prefix}.conv1")
         y = self.conv(self.norm(y, f"{prefix}.norm2", activation="relu"), f"{prefix}.conv2")
         return x + y
@@ -112,6 +225,24 @@ class FeatureModel:
     def image_mapping(self, x: array, prefix: str) -> array:
         """Two convs, each followed by a parameter-free InstanceNorm and leaky ReLU; ``x`` is
         added after the second norm and before its activation."""
+        if self._use_nax:
+            channels = int(x.shape[1])
+            spatial = (int(x.shape[2]), int(x.shape[3]), int(x.shape[4]))
+            dtype_bits = 16 if self.precision == "fast-fp16" else 32
+            if nax_conv3d_beneficial(
+                spatial, channels, channels, fused=False, dtype_bits=dtype_bits
+            ):
+                y = self.norm(
+                    self._nax_conv(self.mx.contiguous(x), f"{prefix}.conv1.conv"),
+                    None,
+                    activation="leaky_relu",
+                )
+                return self.norm(
+                    self._nax_conv(self.mx.contiguous(y), f"{prefix}.conv2.conv"),
+                    None,
+                    activation="leaky_relu",
+                    residual=x,
+                )
         y = self.norm(self.conv(x, f"{prefix}.conv1.conv"), None, activation="leaky_relu")
         return self.norm(
             self.conv(y, f"{prefix}.conv2.conv"), None, activation="leaky_relu", residual=x
@@ -153,9 +284,16 @@ class AutomaticModel(FeatureModel):
     construction and define the output channel order.
     """
 
-    def __init__(self, weights: Mapping[str, array], class_ids: Sequence[int], *, mx: MlxRuntime):
+    def __init__(
+        self,
+        weights: Mapping[str, array],
+        class_ids: Sequence[int],
+        *,
+        mx: MlxRuntime,
+        precision: Precision = "float32",
+    ):
         """Initialize the automatic segmentation head for selected class IDs."""
-        super().__init__(weights, mx=mx, branch="up_layers_auto")
+        super().__init__(weights, mx=mx, branch="up_layers_auto", precision=precision)
         self.embedding = self.embed_classes(class_ids)
         mx.eval(self.embedding)
 

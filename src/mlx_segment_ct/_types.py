@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 type Checkpoint = Literal["NV-Segment-CT", "NV-Segment-CTMR"]
 type ModelId = Literal["mlx-segment-ct", "mlx-segment-ctmr"]
 type Modality = Literal["CT_BODY", "MRI_BODY", "MRI_BRAIN"]
+type Precision = Literal["float32", "fast-fp32", "fast-fp16"]
 type Restoration = Literal["scores", "bundle"]
 
 type NumericScalar = (
@@ -217,6 +218,7 @@ class RunArguments(TypedDict, total=False):
     interactive: bool
     overwrite: bool
     modality: Modality | None
+    precision: Precision
     restoration: Restoration
 
 

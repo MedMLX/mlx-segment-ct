@@ -9,6 +9,7 @@ from medmlx_core.typing import MlxRuntime
 if TYPE_CHECKING:
     from mlx.core import array
 
+from mlx_segment_ct._types import Precision
 from mlx_segment_ct.mlx_network import FEATURES, AutomaticModel, FeatureModel, required_shapes
 from mlx_segment_ct.mlx_upsample import AutomaticUpsample
 
@@ -20,9 +21,15 @@ class PointModel(FeatureModel):
     ``up_layers`` weights. Output logits are for a single object.
     """
 
-    def __init__(self, weights: dict[str, array], *, mx: MlxRuntime):
+    def __init__(
+        self,
+        weights: dict[str, array],
+        *,
+        mx: MlxRuntime,
+        precision: Precision = "float32",
+    ):
         """Initialize the native point-conditioned correction network."""
-        super().__init__(weights, mx=mx, branch="up_layers")
+        super().__init__(weights, mx=mx, branch="up_layers", precision=precision)
         self.output_upsample = AutomaticUpsample(
             weights["point_head.output_upscaling.0.weight"], mx=mx
         )

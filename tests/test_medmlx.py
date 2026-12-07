@@ -358,6 +358,7 @@ REJECTIONS = {
     "bad-suffix": {"image_path": "not_nifti"},
     "out-of-range": {"classes": [512]},
     "non-boolean": {"overwrite": "yes"},
+    "bad-precision": {"precision": "fp16"},
     "existing-output": {"output_dir": "existing"},
     "before-download": {"weights_path": None, "classes": [512]},
 }
@@ -496,3 +497,13 @@ def test_segment_full_networks_end_to_end_on_metal(
         assert np.allclose(saved.affine, affine, rtol=0, atol=1e-5)
         assert saved.get_data_dtype() == np.float32
         assert set(np.unique(np.asanyarray(saved.dataobj)).tolist()) <= labels
+    fast = cast("RawRunner", medmlx.run)(
+        model="mlx-segment-ct",
+        image_path=source,
+        weights_path=weights,
+        output_dir=tmp_path / "out_fast_fp16",
+        classes=[3, 1],
+        precision="fast-fp16",
+    )
+    assert fast["details"]["precision"] == "fast-fp16"
+    validate_outputs(fast)
