@@ -141,6 +141,7 @@ class Details(TypedDict, total=False):
     blend_mode: str
     padding_mode: str
     padded_shape: list[int]
+    predicted_accumulator_bytes: int
     modality: str
     checkpoint: str
     restoration: str

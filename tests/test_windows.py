@@ -101,6 +101,39 @@ def test_automatic_rolling_matches_monai(name: str, reduce_labels: bool) -> None
     automatic_case(data, model, HostArrays, reduce_labels=reduce_labels)
 
 
+def test_retired_strips_match_monai_score_planes() -> None:
+    """Check every class and halo against ordered MONAI sums, including the last partial stride."""
+    data, _ = load_fixture("window_constant")
+    model = AutomaticStandIn(int(data["network_seed"]), mx=HOST)
+    expected = data["planes"]
+    visited: list[list[int]] = []
+    destinations = [
+        (slice(0, 3), np.empty_like(expected[:, :, :3])),
+        (slice(2, 5), np.empty_like(expected[:, :, 2:5])),
+        (slice(4, 9), np.empty_like(expected[:, :, 4:9])),
+    ]
+
+    def predict(patch: HostArray, coords: PatchCoordinates) -> Iterator[HostArray]:
+        visited.append([section.start for section in coords[0][2:]])
+        values = model(patch)
+        yield values[:, :1]
+        yield values[:, 1:]
+
+    def writer(target: HostArray) -> Callable[[int, HostArray], None]:
+        def store(plane: int, scores: HostArray) -> None:
+            target[:, plane] = scores
+        return store
+
+    stream_scores(
+        data["image"], predict, data["class_ids"].tolist(),
+        cast("Sequence[int]", data["roi"]), mx=HostArrays,
+        score_strips=[(rows, writer(target)) for rows, target in destinations],
+    )
+    assert np.array_equal(visited, data["coordinates"])
+    for rows, target in destinations:
+        assert_bitwise(target, expected[:, :, rows], "strip scores")
+
+
 @pytest.mark.parametrize("name", ["constant", "padded", "gaussian"])
 def test_automatic_full_logit_stitching_matches_monai(name: str, mx: MlxRuntime) -> None:
     """Compare full-logit stitching with MONAI recordings."""

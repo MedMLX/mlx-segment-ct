@@ -21,7 +21,9 @@ is outside the grid is background and one whose nearest neighbor is uncovered is
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from copy import copy
+from dataclasses import dataclass, replace
+from itertools import pairwise
 
 import numpy as np
 
@@ -71,6 +73,47 @@ class ScoreRestorer:
             self._offsets = self._axis_buckets.offsets
         self._previous: _Plane | None = None
         self._next = 0
+        self._strips: list[ScoreRestorer] = []
+
+    def row_strips(
+        self, starts: Sequence[int], patch: int
+    ) -> list[tuple[slice, Callable[[int, HostArray], None]]]:
+        """Partition a separable grid by interpolation cell, sharing the destination mask.
+
+        Each strip includes one extra row for the upper interpolation corner.
+        Even row offsets preserve round-to-even nearest-neighbor ties in local coordinates.
+        """
+        axes = self._axis_buckets
+        depth, rows, columns = self._grid.preprocessed_shape
+        if axes is None or len(starts) < 2:
+            return []
+        cells = _clip(np.floor(axes.positions[1]).astype(np.int64), rows)
+        # Stop before the next window's first row, allowing for the interpolation halo.
+        edges = {0, rows}
+        for origin in starts:
+            for boundary in (origin - 1, origin + patch):
+                if 0 < boundary < rows:
+                    edges.add(boundary - boundary % 2)
+        boundaries = sorted(edges)
+        callbacks: list[tuple[slice, Callable[[int, HostArray], None]]] = []
+        for start, stop in pairwise(boundaries):
+            region = slice(start, min(stop + 1, rows))
+            selected = (start <= cells) & (cells < stop)
+            child = copy(self)
+            child._strips = []
+            child._grid = replace(
+                self._grid, preprocessed_shape=(depth, region.stop - start, columns)
+            )
+            child._axis_buckets = replace(
+                axes,
+                axes=(axes.axes[0], axes.axes[1][selected], axes.axes[2]),
+                positions=(
+                    axes.positions[0], axes.positions[1][selected] - start, axes.positions[2]
+                ),
+            )
+            self._strips.append(child)
+            callbacks.append((region, child.add_plane))
+        return callbacks
 
     def add_plane(self, index: int, scores: HostArray) -> None:
         """Accept preprocessed plane ``index`` as (classes, Y, Z) scores; copies the view."""
@@ -99,6 +142,10 @@ class ScoreRestorer:
 
     def finish(self) -> tuple[FloatArray, DoubleArray]:
         """The (1, X, Y, Z) float32 restored labels and their affine."""
+        if self._strips:
+            for child in self._strips:
+                child.finish()
+            return self._output[None], self._grid.affine
         if self._next != self._planes:
             raise ValueError(
                 f"Restoration received {self._next} of {self._planes} preprocessed planes"

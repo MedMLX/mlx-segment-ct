@@ -5,7 +5,9 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Buffer, Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from itertools import groupby, product
+from itertools import groupby, pairwise, product
+from math import prod
+from mmap import mmap
 from typing import cast
 
 import numpy as np
@@ -109,6 +111,12 @@ def centered_padding(shape: Sequence[int], roi: Sequence[int]) -> list[tuple[int
     ]
 
 
+def window_starts(size: int, patch: int, overlap: float) -> list[int]:
+    """Place windows on a padded axis, pulling the final window back to the edge."""
+    step = patch if patch == size else max(int(patch * (1 - overlap)), 1)
+    return [min(i * step, size - patch) for i in range((size - patch + step - 1) // step + 1)]
+
+
 def ring_slices(start: int, length: int, depth: int) -> list[tuple[slice, slice]]:
     """Pair patch-relative and ring slices, splitting only at wraparound."""
     slot = start % depth
@@ -117,6 +125,84 @@ def ring_slices(start: int, length: int, depth: int) -> list[tuple[slice, slice]
     if first < length:
         parts.append((slice(first, length), slice(0, length - first)))
     return parts
+
+
+class _StripScores:
+    """Keep a score slab until its last transverse patch and depth group have contributed."""
+
+    def __init__(
+        self,
+        starts: list[list[int]],
+        roi: tuple[int, ...],
+        channels: int,
+        depth_coverage: HostArray,
+        transverse: HostArray,
+        consumers: Sequence[tuple[slice, Callable[[int, HostArray], None]]],
+    ) -> None:
+        self.channels = channels
+        self.coverage = depth_coverage
+        self.transverse = transverse
+        self.consumers = consumers
+        # These boundaries allow the overlap to survive the next group without a copy.
+        edges = sorted({v for x in starts[0] for v in (x, x + roi[0])})
+        self.depths = {
+            x: [(a, b) for a, b in pairwise(edges) if x <= a < x + roi[0]]
+            for x in starts[0]
+        }
+        self.next_x = dict(zip(starts[0], [*starts[0][1:], edges[-1]], strict=True))
+        self.last_y = [
+            max(y for y in starts[1] if y < region.stop and y + roi[1] > region.start)
+            for region, _ in consumers
+        ]
+        self.last_z = starts[2][-1]
+        self.tiles: dict[tuple[int, int], HostArray] = {}
+        self.live_bytes = 0
+        self.peak_bytes = 0
+        self.invalid = False
+
+    def add(self, spatial: tuple[slice, ...], classes: slice, prediction: HostArray) -> None:
+        """Accumulate a projected class block, then release any newly completed slabs."""
+        x, y, z = spatial
+        for i, (region, consume) in enumerate(self.consumers):
+            first, end = max(y.start, region.start), min(y.stop, region.stop)
+            if first >= end:
+                continue
+            source_rows = slice(first - y.start, end - y.start)
+            target_rows = slice(first - region.start, end - region.start)
+            last = (
+                y.start == self.last_y[i] and z.start == self.last_z
+                and classes.stop == self.channels
+            )
+            for lo, hi in self.depths[x.start]:
+                key = (i, lo)
+                tile = self.tiles.get(key)
+                if tile is None:
+                    shape = (
+                        hi - lo, self.channels, region.stop - region.start, self.transverse.shape[1]
+                    )
+                    # Anonymous pages start at zero and return to the OS when
+                    # the final view dies, even for differently sized slabs.
+                    tile = np.ndarray(shape, dtype=np.float32, buffer=mmap(-1, 4 * prod(shape)))
+                    self.tiles[key] = tile
+                    self.live_bytes += tile.nbytes
+                    self.peak_bytes = max(self.peak_bytes, self.live_bytes)
+                fragment = prediction[0, :, lo - x.start : hi - x.start, source_rows, :]
+                tile[:, classes, target_rows, z] += np.moveaxis(fragment, 0, 1)
+                if last and hi <= self.next_x[x.start]:
+                    self.finish(lo, tile, region, consume)
+                    self.live_bytes -= tile.nbytes
+                    del self.tiles[key]
+                del tile
+
+    def finish(
+        self, start: int, tile: HostArray, region: slice, consume: Callable[[int, HostArray], None]
+    ) -> None:
+        """Normalize and restore completed planes before releasing their backing tile."""
+        for plane, scores in enumerate(tile, start):
+            count = np.minimum(self.coverage[plane] * self.transverse[region], 2**24)
+            scores /= count.astype(np.float32)
+            self.invalid |= not np.isfinite(scores).all()
+            consume(plane, scores)
 
 
 def rolling_logits[ArrayT: ArrayValue](
@@ -170,6 +256,7 @@ def stream_scores[ArrayT: ArrayValue](
     metrics: Metrics | RollingMetricsBuilder | None = None,
     mx: ArrayBoundary[ArrayT] | None = None,
     reduce_labels: bool = False,
+    score_strips: Sequence[tuple[slice, Callable[[int, HostArray], None]]] = (),
 ) -> HostArray | None:
     """Stream normalized score/count planes in axis-0 order, optionally reducing labels.
 
@@ -183,6 +270,9 @@ def stream_scores[ArrayT: ArrayValue](
     Windows are placed with the given ``overlap`` fraction; scores are divided by
     the accumulated weight (``weight`` defaults to ones, i.e. constant blending).
     A predictor can yield contiguous class blocks in ``class_ids`` order.
+    For unit weights, independent ``score_strips`` consumers accept their
+    respective (possibly overlapping) rows in ascending plane order. Each
+    strip is released after its final patch contribution and callback.
     With ``reduce_labels`` the result is float32 ``(1, 1, X, Y, Z)`` global labels
     cropped to the input size; otherwise ``None``. Raises ``ValueError`` for
     malformed inputs, a patch output of the wrong shape, non-finite scores, or
@@ -205,21 +295,16 @@ def stream_scores[ArrayT: ArrayValue](
     pairs = centered_padding(original, roi)
     padding = [value for pair in reversed(pairs) for value in pair]
     raw = np.pad(inputs, [(0, 0), (0, 0), *pairs], mode="edge") if any(padding) else inputs
-    interval = tuple(
-        patch if patch == size else max(int(patch * (1 - overlap)), 1)
-        for size, patch in zip(padded, roi, strict=True)
-    )
-    starts = [
-        [min(i * step, size - patch) for i in range((size - patch + step - 1) // step + 1)]
-        for size, patch, step in zip(padded, roi, interval, strict=True)
-    ]
+    starts = [window_starts(size, patch, overlap) for size, patch in zip(padded, roi, strict=True)]
     windows = [
         tuple(slice(i, i + width) for i, width in zip(pos, roi, strict=True))
         for pos in product(*starts)
     ]
     depth, channels = roi[0], len(class_ids)
     # Finalization visits one depth slot at a time. Keep each slot contiguous.
-    scores = np.zeros((depth, channels, *padded[1:]), dtype=np.float32)
+    if score_strips and (weight is not None or reduce_labels or finalized is not None):
+        raise ValueError("Strip restoration requires unit weights and a single score consumer")
+    scores = None if score_strips else np.zeros((depth, channels, *padded[1:]), dtype=np.float32)
     counts = np.zeros((depth, *padded[1:]), dtype=np.float32) if weight is not None else None
     reducer = LabelReducer(class_ids, padded[1:]) if reduce_labels else None
     if reducer is None:
@@ -245,13 +330,17 @@ def stream_scores[ArrayT: ArrayValue](
     groups = [
         (int(origin), list(patches)) for origin, patches in groupby(windows, lambda s: s[0].start)
     ]
+    strips = (
+        _StripScores(starts, roi, channels, coverage[0], transverse_coverage, score_strips)
+        if score_strips else None
+    )
     if metrics is not None:
         metrics.update(
             padded_shape=list(padded),
             padding=padding,
             streaming_axis=0,
             ring_depth=depth,
-            predicted_accumulator_bytes=scores.nbytes,
+            predicted_accumulator_bytes=0 if scores is None else scores.nbytes,
             count_buffer_bytes=(
                 counts.nbytes
                 if counts is not None
@@ -265,6 +354,10 @@ def stream_scores[ArrayT: ArrayValue](
         origin: int, spatial: tuple[slice, ...], classes: slice, prediction: HostArray
     ) -> None:
         """Accumulate one class block and count each patch's blend weights once."""
+        if strips is not None:
+            strips.add(spatial, classes, prediction)
+            return
+        assert scores is not None
         if weights is not None:
             # MONAI weights in the predictor dtype before FP32 accumulation.
             prediction = np.array(prediction)
@@ -280,6 +373,7 @@ def stream_scores[ArrayT: ArrayValue](
     def finish(origin: int, end: int) -> None:
         """Finalize completed score planes and track invalid values."""
         nonlocal invalid
+        assert scores is not None
         for plane in range(origin, end):
             slot = plane % depth
             if counts is None:
@@ -348,7 +442,7 @@ def stream_scores[ArrayT: ArrayValue](
                     values = np.asarray(memoryview(cast("Buffer", prediction)))
                     # Two partial blocks may overlap stitching. Keep only one
                     # queued result when the predictor emits a full window.
-                    queue_limit = 2 if shape[1] < channels else 1
+                    queue_limit = 2 if shape[1] < channels and strips is None else 1
                     while len(queued) >= queue_limit:
                         queued.popleft().result()
                     classes = slice(channel, end_channel)
@@ -360,8 +454,13 @@ def stream_scores[ArrayT: ArrayValue](
                         "NV patch output does not match its admitted channel/spatial shape"
                     )
             end = groups[index + 1][0] if index + 1 < len(groups) else padded[0]
-            queued.append(host.submit(finish, origin, end))
+            if strips is None:
+                queued.append(host.submit(finish, origin, end))
         drain()
+    if strips is not None:
+        invalid |= strips.invalid
+        if metrics is not None:
+            metrics.update(predicted_accumulator_bytes=strips.peak_bytes)
     if invalid or (reducer is not None and reducer.invalid):
         raise ValueError("NV rolling logits contain nonfinite scores or missing coverage")
     if labels is None:

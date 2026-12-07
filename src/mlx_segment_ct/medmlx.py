@@ -556,7 +556,7 @@ def _segment(
         required_shapes,
     )
     from mlx_segment_ct.restoration import ScoreRestorer
-    from mlx_segment_ct.streaming import rolling_logits, stream_scores
+    from mlx_segment_ct.streaming import rolling_logits, stream_scores, window_starts
 
     tick = time.perf_counter()
     rules = plan.rules
@@ -585,7 +585,20 @@ def _segment(
     restorer = (
         ScoreRestorer(prepared.restoration_grid(), class_ids) if restoration == "scores" else None
     )
-    finalized = None if restorer is None else _restoring(restorer, inputs.shape[2:], roi_size)
+    # Large all-class projections can retire transverse strips independently on
+    # separable grids. The plane consumer also handles padded and oblique grids.
+    score_strips = (
+        restorer.row_strips(window_starts(inputs.shape[3], roi_size[1], 0.25), roi_size[1])
+        if restorer is not None
+        and len(class_ids) > CLASS_BLOCK_SIZE
+        and inputs.shape[3] > roi_size[1]
+        and all(n >= r for n, r in zip(inputs.shape[2:], roi_size, strict=True))
+        else []
+    )
+    finalized = (
+        _restoring(restorer, inputs.shape[2:], roi_size)
+        if restorer is not None and not score_strips else None
+    )
     # MLX can finish queued work before allocating the next activation. Multi-block
     # projections leave a second score block with the host stitcher.
     feature_bytes = FEATURES * prod(roi_size) * np.dtype(np.float32).itemsize
@@ -599,7 +612,8 @@ def _segment(
             labels = rolling_logits(inputs, predict, class_ids, roi_size, metrics=metrics)
         else:
             labels = stream_scores(
-                inputs, predict, class_ids, roi_size, metrics=metrics, finalized=finalized
+                inputs, predict, class_ids, roi_size, metrics=metrics, finalized=finalized,
+                score_strips=score_strips,
             )
     except ValueError as exc:
         raise ModelExecutionError(str(exc)) from exc
@@ -620,6 +634,7 @@ def _segment(
     validate_labels(restored, class_ids)
     publish({destination: lambda path: save_label_map(path, restored, restored_affine)})
     values = set(class_ids) | {0}
+    rolling = cast("RollingMetrics", metrics)
     details: Details = {
         "mode": "segment_all" if label_ids is None else "class_prompt",
         "label_names": list(plan.label_names),
@@ -636,7 +651,8 @@ def _segment(
         "overlap": 0.25,
         "blend_mode": "constant",
         "padding_mode": "replicate",
-        "padded_shape": cast("RollingMetrics", metrics)["padded_shape"],
+        "padded_shape": rolling["padded_shape"],
+        "predicted_accumulator_bytes": rolling["predicted_accumulator_bytes"],
         "patch_count": patch_count,
         "load_preprocess_seconds": round(load_seconds, 6),
         "inference_stitch_seconds": round(inference_seconds, 6),

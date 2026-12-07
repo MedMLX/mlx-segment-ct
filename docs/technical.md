@@ -1,5 +1,39 @@
 # Technical notes
 
+## All-class CT score buffers
+
+On HCC-TACE-Seg HCC_063, restoring completed strips of scores reduced the peak
+host score allocation by 438 MB (17.9%) and the peak process footprint by
+463 MB. Inference and stitching took 0.65 s longer. Every compressed output
+mask matched the baseline byte for byte.
+
+| HCC_063, 117 classes | Plane ring | Strip restoration |
+| --- | ---: | ---: |
+| Peak host score buffers (GB) | 2.446 | 2.008 |
+| Peak process footprint (GB) | 7.238 | 6.775 |
+| Peak MLX allocation (GB) | 3.659 | 3.659 |
+| Inference and stitching (s) | 8.66 | 9.31 |
+| Full runner call (s) | 9.18 | 9.83 |
+
+The 512×512×99 CT resampled to 275×249×164 and required 18 windows of
+128³ voxels at 25% overlap. Each strip retains one extra row for
+interpolation. Once its last contributing patch and class block have arrived,
+the runner normalizes the completed planes, restores their labels and releases
+their backing pages. The FP32 additions for each voxel follow the original
+patch order. Score restoration uses strips on separable, unpadded grids when
+the classes span multiple projections and the row dimension spans multiple windows.
+
+The table gives medians of six alternating fresh-process pairs on an M5 Max
+(128 GB), with MLX 0.32.5, NumPy 2.5.4, baseline `1b55e80` and checkpoint
+`e6f4585`. The score measurement counts live FP32 accumulator storage.
+Process footprint comes from macOS `time -l`. The 96.9% paired ratios were
+0.932–0.940 for footprint and 1.068–1.083 for inference and stitching. All
+memory values in this table use decimal GB.
+
+On a second CT, HCC_004, the 214×186×131 grid required eight patches. Strip
+restoration produced the same compressed mask as the plane ring. Stored MONAI
+fixtures also matched every FP32 score, including the shared halo rows.
+
 ## Automatic CT and MRI inference
 
 The automatic runner projects up to 64 classes at a time. Above its resident

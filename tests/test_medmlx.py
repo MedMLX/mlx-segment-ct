@@ -273,6 +273,18 @@ def test_score_restoration_interpolates_scores_at_source_voxels(name: str, tmp_p
     assert np.array_equal(restored_affine, bundle_affine)
     expected = dense_restoration(scores, prepared.affine, affine, volume.shape[1:], class_ids)
     assert_restored(restored[0], expected, name)
+    # Source cells straddling strips need the neighboring row on flipped and resampled grids.
+    from mlx_segment_ct.streaming import window_starts
+
+    strips = ScoreRestorer(prepared.restoration_grid(), class_ids)
+    rows = scores.shape[2]
+    patch = min(4, rows)
+    consumers = strips.row_strips(window_starts(rows, patch, 0.25), patch)
+    if consumers:
+        for region, consume in consumers:
+            for index in range(scores.shape[1]):
+                consume(index, scores[:, index, region])
+        np.testing.assert_array_equal(strips.finish()[0], restored)
     # Voxels that nearest restoration places outside the foreground crop stay background.
     crop, _ = prepared.invert(np.ones((1, *scores.shape[1:]), dtype=np.float32))
     assert not restored[crop == 0].any()
