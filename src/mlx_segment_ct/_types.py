@@ -8,6 +8,7 @@ they do not replace either runtime or claim complete upstream API coverage.
 
 from __future__ import annotations
 
+import io
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from os import PathLike
 from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, Required, TypedDict
@@ -300,6 +301,18 @@ class NiftiImage(Protocol):
 
     def set_qform(self, affine: HostArray, code: int | None = None) -> None:
         """Set the qform affine and optional code."""
+        ...
+
+    def to_filename(self, filename: str | PathLike[str]) -> None:
+        """Write the image to a path using its format."""
+        ...
+
+    def to_stream(self, io_obj: io.IOBase) -> None:
+        """Serialize the complete single-file NIfTI to a stream."""
+        ...
+
+    def set_filename(self, filename: str) -> None:
+        """Record the file path on the image's file map."""
         ...
 
 

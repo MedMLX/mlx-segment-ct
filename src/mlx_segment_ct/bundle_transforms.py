@@ -43,6 +43,7 @@ from medmlx_core.transforms import (
     scale_intensity_range,
     spacing,
 )
+from medmlx_core.volumes import save_nifti
 from nibabel import orientations
 from nibabel.filebasedimages import ImageFileError
 from nibabel.spatialimages import HeaderDataError
@@ -381,7 +382,7 @@ def save_label_map(path: Path, labels: HostArray, affine: DoubleArray) -> None:
     image = nifti_api.Nifti1Image(data.astype(np.float32, copy=False), affine)
     image.set_sform(affine, code=1)
     image.set_qform(affine, code=1)
-    nifti_api.save(image, str(path))
+    save_nifti(image, path)
 
 
 @lru_cache(maxsize=64)
