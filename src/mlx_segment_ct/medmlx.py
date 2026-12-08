@@ -628,8 +628,12 @@ def _segment(
     # projections leave a second score block with the host stitcher.
     feature_bytes = FEATURES * prod(roi_size) * np.dtype(np.float32).itemsize
     window_buffers = 6 if len(class_ids) > CLASS_BLOCK_SIZE else 4
+    padded_h = max(inputs.shape[3], roi_size[1])
+    padded_w = max(inputs.shape[4], roi_size[2])
+    slab_bytes = len(class_ids) * roi_size[0] * padded_h * padded_w * 4
+    slab_budget = slab_bytes if not score_strips and slab_bytes <= 4 * 1024**3 else 0
     caller_limit = mx.get_memory_limit()
-    budget = mx.get_active_memory() + window_buffers * feature_bytes
+    budget = mx.get_active_memory() + window_buffers * feature_bytes + slab_budget
     tick = time.perf_counter()
     mx.set_memory_limit(min(caller_limit, budget))
     try:

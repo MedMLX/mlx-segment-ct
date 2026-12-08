@@ -8,7 +8,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from itertools import groupby, pairwise, product
 from math import prod
 from mmap import mmap
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 
@@ -20,6 +20,12 @@ from mlx_segment_ct._types import (
     Metrics,
     RollingMetricsBuilder,
 )
+
+if TYPE_CHECKING:
+    from medmlx_core.typing import MlxRuntime
+    from mlx.core import array
+
+_METAL_SLAB_MAX_BYTES = 4 * 1024**3
 
 
 def label_dtype(class_ids: Sequence[int]) -> type[np.uint8] | type[np.uint16]:
@@ -205,6 +211,228 @@ class _StripScores:
             consume(plane, scores)
 
 
+def _stream_scores_metal(
+    raw: HostArray,
+    predictor: CoordinatePredictor[array],
+    class_ids: Sequence[int],
+    roi: tuple[int, ...],
+    padded: tuple[int, ...],
+    padding: list[int],
+    groups: list[tuple[int, list[tuple[slice, ...]]]],
+    weights: HostArray | None,
+    coverage: list[HostArray],
+    transverse_coverage: HostArray,
+    labels: HostArray | None,
+    finalized: Callable[[int, HostArray, HostArray], None] | None,
+    metrics: Metrics | RollingMetricsBuilder | None,
+    mx: MlxRuntime,
+) -> None:
+    """Blend and reduce/export axis-0 ring slabs directly on Metal."""
+    from medmlx_core.sliding_window import INVALID_LABEL, reduce_label_slab
+
+    depth, channels = roi[0], len(class_ids)
+    scores_mx = mx.zeros((depth, channels, *padded[1:]), dtype=mx.float32)
+    counts_mx = mx.zeros((depth, *padded[1:]), dtype=mx.float32) if weights is not None else None
+    if metrics is not None:
+        metrics.update(
+            padded_shape=list(padded),
+            padding=padding,
+            streaming_axis=0,
+            ring_depth=depth,
+            predicted_accumulator_bytes=scores_mx.nbytes,
+            count_buffer_bytes=(
+                counts_mx.nbytes
+                if counts_mx is not None
+                else transverse_coverage.nbytes + sum(axis.nbytes for axis in coverage)
+            ),
+            label_buffer_bytes=0 if labels is None else labels.nbytes,
+            accumulator_dtype="float32",
+        )
+    device_raw = mx.array(raw)
+    weights_mx = None if weights is None else mx.array(weights, dtype=mx.float32)
+    class_ids_mx = mx.array(np.array(class_ids, dtype=np.uint16), dtype=mx.uint16)
+    cov0_mx = (
+        mx.array(coverage[0].astype(np.int64, copy=False), dtype=mx.int64)
+        if counts_mx is None
+        else None
+    )
+    trans_mx = (
+        mx.array(transverse_coverage.astype(np.int64, copy=False), dtype=mx.int64)
+        if counts_mx is None
+        else None
+    )
+    any_invalid_mx = mx.array(False)
+    zero_scalar = mx.array(0.0, dtype=mx.float32)
+    mx.eval(scores_mx, device_raw, class_ids_mx, zero_scalar)
+    queued: deque[Future[None]] = deque()
+
+    def drain() -> None:
+        """Finish queued host copy/callback work before reusing storage."""
+        while queued:
+            queued.popleft().result()
+
+    def copy_labels(lo: int, hi: int, slab: array) -> None:
+        assert labels is not None
+        labels[lo:hi] = np.asarray(slab)
+
+    def finalize_chunk(
+        lo: int,
+        hi: int,
+        norm_slab: array,
+        count_slab: array,
+        lbl_slab: array | None,
+    ) -> None:
+        norm_host = np.asarray(norm_slab, dtype=np.float32)
+        count_host = np.asarray(count_slab, dtype=np.float32)
+        if lbl_slab is not None:
+            assert labels is not None
+            labels[lo:hi] = np.asarray(lbl_slab)
+        assert finalized is not None
+        for offset, plane in enumerate(range(lo, hi)):
+            finalized(plane, norm_host[offset], count_host[offset])
+
+    with ThreadPoolExecutor(max_workers=1) as host:
+        try:
+            for index, (origin, patches) in enumerate(groups):
+                for spatial in patches:
+                    coords = [slice(0, 1), slice(None), *spatial]
+                    output = predictor(device_raw[tuple(coords)], [coords])
+                    blocks = output if isinstance(output, Iterator) else iter((output,))
+                    del output
+                    channel = 0
+                    for prediction in blocks:
+                        shape = tuple(prediction.shape)
+                        if (
+                            len(shape) != 5
+                            or shape[0] != 1
+                            or shape[2:] != roi
+                            or not 0 < shape[1] <= channels - channel
+                        ):
+                            raise ValueError(
+                                "NV patch output does not match its admitted channel/spatial shape"
+                            )
+                        end_channel = channel + shape[1]
+                        classes = slice(channel, end_channel)
+                        block = prediction[0]
+                        if weights_mx is not None:
+                            block = block * weights_mx
+                        tr = mx.transpose(block, (1, 0, 2, 3))
+                        slices_list = ring_slices(origin, depth, depth)
+                        score_updates = [
+                            (target, scores_mx[(target, classes, *spatial[1:])] + tr[source])
+                            for source, target in slices_list
+                        ]
+                        if (
+                            counts_mx is not None
+                            and weights_mx is not None
+                            and classes.start == 0
+                        ):
+                            count_updates = [
+                                (target, counts_mx[(target, *spatial[1:])] + weights_mx[source])
+                                for source, target in slices_list
+                            ]
+                            mx.eval(*(u for _, u in score_updates), *(u for _, u in count_updates))
+                            for target, updated in score_updates:
+                                scores_mx[(target, classes, *spatial[1:])] = updated
+                            for target, updated in count_updates:
+                                counts_mx[(target, *spatial[1:])] = updated
+                            del count_updates
+                        else:
+                            mx.eval(*(u for _, u in score_updates))
+                            for target, updated in score_updates:
+                                scores_mx[(target, classes, *spatial[1:])] = updated
+                        channel = end_channel
+                        del prediction, block, tr, score_updates
+                    if channel != channels:
+                        raise ValueError(
+                            "NV patch output does not match its admitted channel/spatial shape"
+                        )
+                    if counts_mx is not None:
+                        mx.async_eval(scores_mx, counts_mx)
+                    else:
+                        mx.async_eval(scores_mx)
+                end = groups[index + 1][0] if index + 1 < len(groups) else padded[0]
+                for src_rel, slot_slice in ring_slices(origin, end - origin, depth):
+                    lo = origin + cast("int", src_rel.start)
+                    hi = origin + cast("int", src_rel.stop)
+                    if counts_mx is None:
+                        assert cov0_mx is not None and trans_mx is not None
+                        count_slab = mx.minimum(
+                            cov0_mx[lo:hi, None, None] * trans_mx[None, :, :], 2**24
+                        ).astype(mx.float32)
+                    else:
+                        count_slab = counts_mx[slot_slice]
+                    scores_slice = scores_mx[slot_slice]
+                    if labels is not None and finalized is None:
+                        lbl_slab = reduce_label_slab(
+                            scores_slice,
+                            count_slab,
+                            class_ids_mx,
+                            positive_only=True,
+                            channel_axis=1,
+                        )
+                        any_invalid_mx = mx.logical_or(
+                            any_invalid_mx, mx.any(lbl_slab == INVALID_LABEL)
+                        )
+                        mx.eval(lbl_slab, any_invalid_mx)
+                        drain()
+                        queued.append(host.submit(copy_labels, lo, hi, lbl_slab))
+                        del lbl_slab
+                    elif finalized is not None:
+                        norm_slab = scores_slice / count_slab[:, None, :, :]
+                        if labels is not None:
+                            lbl_slab = reduce_label_slab(
+                                scores_slice,
+                                count_slab,
+                                class_ids_mx,
+                                positive_only=True,
+                                channel_axis=1,
+                            )
+                            any_invalid_mx = mx.logical_or(
+                                any_invalid_mx, mx.any(lbl_slab == INVALID_LABEL)
+                            )
+                            mx.eval(norm_slab, count_slab, lbl_slab, any_invalid_mx)
+                        else:
+                            slab_bad = mx.logical_not(mx.all(mx.isfinite(norm_slab)))
+                            if counts_mx is not None:
+                                slab_bad = mx.logical_or(
+                                    slab_bad, mx.logical_not(mx.all(count_slab > 0))
+                                )
+                            any_invalid_mx = mx.logical_or(any_invalid_mx, slab_bad)
+                            mx.eval(norm_slab, count_slab, any_invalid_mx)
+                            lbl_slab = None
+                        drain()
+                        queued.append(
+                            host.submit(finalize_chunk, lo, hi, norm_slab, count_slab, lbl_slab)
+                        )
+                        del norm_slab, lbl_slab
+                    else:
+                        norm_slab = scores_slice / count_slab[:, None, :, :]
+                        slab_bad = mx.logical_not(mx.all(mx.isfinite(norm_slab)))
+                        if counts_mx is not None:
+                            slab_bad = mx.logical_or(
+                                slab_bad, mx.logical_not(mx.all(count_slab > 0))
+                            )
+                        any_invalid_mx = mx.logical_or(any_invalid_mx, slab_bad)
+                        mx.eval(any_invalid_mx)
+                        del norm_slab, slab_bad
+                    del count_slab, scores_slice
+                    clear_len = min(hi - lo, padded[0] - depth - lo)
+                    if clear_len > 0:
+                        slot_start = cast("int", slot_slice.start)
+                        clear_slice = slice(slot_start, slot_start + clear_len)
+                        scores_mx[clear_slice] = zero_scalar
+                        if counts_mx is not None:
+                            counts_mx[clear_slice] = zero_scalar
+                            mx.async_eval(scores_mx, counts_mx)
+                        else:
+                            mx.async_eval(scores_mx)
+        finally:
+            drain()
+    if bool(any_invalid_mx.item()):
+        raise ValueError("NV rolling logits contain nonfinite scores or missing coverage")
+
+
 def rolling_logits[ArrayT: ArrayValue](
     inputs: ArrayValue,
     predictor: CoordinatePredictor[ArrayT],
@@ -304,22 +532,15 @@ def stream_scores[ArrayT: ArrayValue](
     # Finalization visits one depth slot at a time. Keep each slot contiguous.
     if score_strips and (weight is not None or reduce_labels or finalized is not None):
         raise ValueError("Strip restoration requires unit weights and a single score consumer")
-    scores = None if score_strips else np.zeros((depth, channels, *padded[1:]), dtype=np.float32)
-    counts = np.zeros((depth, *padded[1:]), dtype=np.float32) if weight is not None else None
-    reducer = LabelReducer(class_ids, padded[1:]) if reduce_labels else None
-    if reducer is None:
-        _validate_class_ids(class_ids)
-    labels = np.empty(padded, dtype=label_dtype(class_ids)) if reduce_labels else None
-    rows_per_tile = min(padded[1], max(1, 32768 // padded[2]))
-    invalid = False
     weights = None if weight is None else np.asarray(weight)
     if weights is not None and (weights.shape != roi or weights.dtype != np.float32):
         raise ValueError("Rolling weights must be an FP32 ROI map")
+    _validate_class_ids(class_ids)
     # With unit weights the complete Cartesian patch grid gives separable
     # coverage. Repeated FP32 additions of one saturate at 2**24.
     coverage: list[HostArray] = []
     transverse_coverage = np.empty((0, 0), dtype=np.int64)
-    if counts is None:
+    if weights is None:
         for size, patch, axis_starts in zip(padded, roi, starts, strict=True):
             axis = np.zeros(size + 1, dtype=np.int64)
             for start in axis_starts:
@@ -330,6 +551,39 @@ def stream_scores[ArrayT: ArrayValue](
     groups = [
         (int(origin), list(patches)) for origin, patches in groupby(windows, lambda s: s[0].start)
     ]
+    labels = np.empty(padded, dtype=label_dtype(class_ids)) if reduce_labels else None
+    if (
+        hasattr(mx, "fast")
+        and not score_strips
+        and depth * channels * padded[1] * padded[2] * 4 <= _METAL_SLAB_MAX_BYTES
+    ):
+        _stream_scores_metal(
+            raw,
+            cast("CoordinatePredictor[array]", predictor),
+            class_ids,
+            roi,
+            padded,
+            padding,
+            groups,
+            weights,
+            coverage,
+            transverse_coverage,
+            labels,
+            finalized,
+            metrics,
+            cast("MlxRuntime", mx),
+        )
+        if labels is None:
+            return None
+        crop = tuple(
+            slice(before, before + size) for (before, _), size in zip(pairs, original, strict=True)
+        )
+        return labels[crop][None, None].astype(inputs.dtype)
+    scores = None if score_strips else np.zeros((depth, channels, *padded[1:]), dtype=np.float32)
+    counts = np.zeros((depth, *padded[1:]), dtype=np.float32) if weights is not None else None
+    reducer = LabelReducer(class_ids, padded[1:]) if reduce_labels else None
+    rows_per_tile = min(padded[1], max(1, 32768 // padded[2]))
+    invalid = False
     strips = (
         _StripScores(starts, roi, channels, coverage[0], transverse_coverage, score_strips)
         if score_strips else None

@@ -33,7 +33,17 @@ def automatic_logits(
     size.
     """
     import medmlx_core.sliding_window as sliding_window
+    import numpy as np
 
+    options = dict(kwargs)
+    if "overlap_prediction" not in options and options.get("predictor_input", "mlx") != "numpy":
+        options["overlap_prediction"] = True
+    if (
+        "accumulation" not in options
+        and "predictor_input" not in options
+        and np.asarray(inputs).dtype == np.float32
+    ):
+        options["accumulation"] = "mlx"
     return cast("SlidingWindowNamespace", sliding_window).sliding_window_inference(
         inputs,
         roi_size,
@@ -44,5 +54,5 @@ def automatic_logits(
         padding_mode="replicate",
         roi_weight_map=roi_weight_map,
         with_coord=with_coord,
-        **kwargs,
+        **options,
     )

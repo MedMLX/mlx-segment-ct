@@ -13,7 +13,6 @@ from medmlx_core.nax_conv import (
     nax_available,
     nax_conv3d,
     nax_conv3d_beneficial,
-    pack_weight,
 )
 from medmlx_core.precision import Float32Operators
 from medmlx_core.typing import MlxRuntime
@@ -59,7 +58,6 @@ class FeatureModel:
         self.precision: Precision = precision
         self._use_nax = precision != "float32" and nax_available(mx)
         self._packed_cache = PackedWeightCache()
-        self._fp16_packed: dict[str, tuple[array, array]] = {}
         self._zero_biases: dict[int, array] = {}
         self.upsamples = {
             stage: AutomaticUpsample(
@@ -95,12 +93,9 @@ class FeatureModel:
             bias = self._zero_bias(int(weight.shape[0]))
         if self.precision == "fast-fp16":
             x_in = x if x.dtype == self.mx.float16 else x.astype(self.mx.float16)
-            cached = self._fp16_packed.get(prefix)
-            if cached is not None and cached[0] is weight:
-                packed = cached[1]
-            else:
-                packed = pack_weight(weight.astype(self.mx.float16), self.mx, layout="ncdhw")
-                self._fp16_packed[prefix] = (weight, packed)
+            packed = self._packed_cache.get(
+                weight, layout="ncdhw", dtype=self.mx.float16, mx=self.mx
+            )
             out = nax_conv3d(
                 x_in,
                 packed,
