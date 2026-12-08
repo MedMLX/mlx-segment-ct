@@ -16,15 +16,8 @@ NV-Segment-CTMR f9f5f51 configs/inference.json uses MONAI 1.6.0:
 
 ``preprocess`` runs ``Spacingd``, the foreground box, the fixed intensity range and
 ``Orientationd`` through ``medmlx_core.transforms``; ``invert`` reorients through it.
-The reader, MONAI's header fix-up, the percentile scaling, the label-map writer and
-``Invertd``'s nearest resampling stay here. That resampling and ``RestorationGrid``
-reproduce Torch's CPU arithmetic in float64 NumPy: ``torch.linspace`` with its
-fused multiply-add, ``affine_grid`` and ``grid_sample`` (5D, border padding) in
-their source operation order, and the 4x4 affine products. For axis-aligned
-affines (no rotation or shear) the results are bitwise identical to MONAI on the
-fixture host, because every product then has a single nonzero term. Oblique
-affines go through the same algorithm but their multi-term sums can round
-differently from a particular BLAS by float64 rounding.
+The shared affine plan supplies the same border-clipped voxel coordinates to
+nearest label inversion on Metal and to coverage-aware score restoration.
 """
 
 from __future__ import annotations
@@ -39,10 +32,14 @@ from typing import Literal, cast
 import nibabel as nib
 import numpy as np
 from medmlx_core.errors import InvalidInputError
+from medmlx_core.geometry import linspace_from_neg_one
+from medmlx_core.metal_resample import sample_volume
 from medmlx_core.transforms import (
+    ResamplePlan,
     axis_codes,
     foreground_box,
     orient,
+    resample_plan,
     scale_intensity_range,
     spacing,
 )
@@ -51,7 +48,6 @@ from nibabel.filebasedimages import ImageFileError
 from nibabel.spatialimages import HeaderDataError
 
 from mlx_segment_ct._types import (
-    BoolArray,
     DoubleArray,
     FloatArray,
     HostArray,
@@ -74,9 +70,6 @@ INTENSITY_PERCENTILES = (1, 99)
 NUMPY_PERCENTILE_VOXELS = 1_000_000
 type Intensity = Literal["range", "percentiles"]
 CROP_MARGIN = 10
-_INT_MAX, _INT_MIN = 2**31 - 1, -(2**31)
-_VELTKAMP_SPLIT = 134217729.0  # 2**27 + 1
-_CHUNK_VOXELS = 1 << 21
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,9 +114,14 @@ class Preprocessed:
         if any(value for pair in pads for value in pair):
             data = np.pad(data, [(0, 0), *pads])
             affine = affine @ _translate([-begin for begin, _ in pads])
-        return _spatial_resample(
-            data, affine, self.resampled.source_affine, self.resampled.source_shape
+        plan = resample_plan(
+            affine, self.resampled.source_affine, _shape(data), self.resampled.source_shape,
+            arithmetic="unfused-paired",
         )
+        values = data.astype(np.float32, copy=False)
+        if plan is None:
+            return values.copy(), affine.copy()
+        return sample_volume(values, plan, mode="nearest"), plan.affine
 
     def restoration_grid(self) -> RestorationGrid:
         """The source-voxel to preprocessed-voxel map that ``invert`` samples through."""
@@ -136,22 +134,21 @@ class Preprocessed:
         )
         if any(self.cropped.start) or self.cropped.end != self.cropped.source_shape:
             resampled_affine = resampled_affine @ start
-        theta, affine = _resample_plan(
+        plan = resample_plan(
             resampled_affine,
             self.resampled.source_affine,
             self.cropped.source_shape,
             self.resampled.source_shape,
+            arithmetic="unfused-paired",
         )
         return RestorationGrid(
             source_shape=self.resampled.source_shape,
-            affine=affine,
+            affine=resampled_affine.copy() if plan is None else plan.affine,
             preprocessed_shape=_shape(self.image),
             resampled_shape=self.cropped.source_shape,
-            theta=theta,
+            theta=None if plan is None else plan.theta,
             to_preprocessed=to_preprocessed @ start,
-            axis_indices=_axis_indices(
-                theta, self.cropped.source_shape, self.resampled.source_shape
-            ),
+            axis_indices=plan.axis_indices() if plan is not None and plan.separable else None,
         )
 
 
@@ -189,10 +186,10 @@ class RestorationGrid:
         elif self.theta is None:
             resampled = (d.astype(np.float64), h.astype(np.float64), w.astype(np.float64))
         else:
-            depth, height, width = self.source_shape
-            bases = (base_axis(width)[w], base_axis(height)[h], base_axis(depth)[d])
-            ix, iy, iz = _grid_coordinates(self.theta, self.resampled_shape, bases)
-            resampled = (iz, iy, ix)
+            plan = ResamplePlan(
+                self.theta, self.affine, self.resampled_shape, self.source_shape, "unfused-paired"
+            )
+            resampled = plan.source_indices(d, h, w)
         m = self.to_preprocessed
         p0, p1, p2 = (
             resampled[0] * m[row, 0] + resampled[1] * m[row, 1] + resampled[2] * m[row, 2]
@@ -270,7 +267,9 @@ def preprocess(
     """
     if not np.isfinite(image).all():
         raise InvalidInputError("NV-Segment-CT image contains non-finite voxel intensities")
-    resampled_image, image_affine = spacing(image, affine, RESAMPLE_SPACING, mode="bilinear")
+    resampled_image, image_affine = spacing(
+        image, affine, RESAMPLE_SPACING, mode="bilinear", backend="metal"
+    )
     resampled = _Resampled(affine, _shape(image))
     start, end = foreground_box(resampled_image, CROP_MARGIN)
     if any(stop <= begin for begin, stop in zip(start, end, strict=True)):
@@ -291,7 +290,9 @@ def preprocess(
     data, image_affine = orient(data, image_affine, "RAS")
     outputs: dict[str, HostArray] = {}
     for key, (volume, volume_affine) in (extra or {}).items():
-        values, values_affine = spacing(volume, volume_affine, RESAMPLE_SPACING, mode="nearest")
+        values, values_affine = spacing(
+            volume, volume_affine, RESAMPLE_SPACING, mode="nearest", backend="metal"
+        )
         if _shape(values) != cropped.source_shape:
             raise InvalidInputError(f"NV-Segment-CT {key} resamples to a different grid")
         values = values[window]
@@ -383,225 +384,12 @@ def save_label_map(path: Path, labels: HostArray, affine: DoubleArray) -> None:
     nifti_api.save(image, str(path))
 
 
-def _spatial_resample(
-    volume: HostArray,
-    src_affine: DoubleArray,
-    dst_affine: DoubleArray,
-    spatial_size: tuple[int, ...],
-) -> tuple[HostArray, DoubleArray]:
-    """MONAI nearest ``spatial_resample`` through ``AffineTransform`` (Torch grid sampling)."""
-    theta, new_affine = _resample_plan(src_affine, dst_affine, _shape(volume), spatial_size)
-    if theta is None:
-        return volume.astype(np.float32), new_affine
-    return _grid_sample(volume, theta, spatial_size), new_affine
-
-
-def _resample_plan(
-    src_affine: DoubleArray,
-    dst_affine: DoubleArray,
-    in_shape: tuple[int, ...],
-    spatial_size: tuple[int, ...],
-) -> tuple[DoubleArray | None, DoubleArray]:
-    """The (3, 4) Torch ``theta`` and output affine; no ``theta`` when MONAI skips."""
-    src = _to_affine_nd(src_affine)
-    dst = _to_affine_nd(dst_affine)
-    try:
-        xform = _to_affine_nd(np.linalg.solve(src, dst))
-    except np.linalg.LinAlgError as exc:
-        raise InvalidInputError(f"NV-Segment-CT source affine is not invertible: {src}") from exc
-    same_size = np.allclose(spatial_size, in_shape)
-    if (np.allclose(src, dst, atol=AFFINE_TOL) and same_size) or (
-        np.allclose(xform, np.eye(4), atol=AFFINE_TOL) and same_size
-    ):
-        return None, np.array(src_affine, dtype=np.float64)
-    new_affine = _torch_matmul(src, xform)
-    theta = _to_norm_affine(xform, in_shape, spatial_size)
-    reverse = [2, 1, 0]
-    theta[:3] = theta[reverse]
-    theta[:, :3] = theta[:, reverse]
-    return theta[:3], new_affine
-
-
-def _to_norm_affine(
-    affine: DoubleArray, src_size: tuple[int, ...], dst_size: tuple[int, ...]
-) -> DoubleArray:
-    """``to_norm_affine(align_corners=False)``; Torch batched 4x4 products."""
-    src_xform = _normalize_transform(src_size)
-    dst_xform = _normalize_transform(dst_size)
-    inverse = np.linalg.inv(dst_xform[None])[0]
-    return _torch_matmul(_torch_matmul(src_xform, affine), inverse)
-
-
-def _normalize_transform(shape: tuple[int, ...]) -> DoubleArray:
-    """Build the align-corners-false voxel-to-normalized coordinate transform."""
-    values = np.asarray(shape, dtype=np.float64)
-    norm = values.copy()
-    norm[norm <= 0.0] = 2.0
-    norm = (1.0 / norm) * 2.0  # Torch evaluates ``2.0 / t`` as reciprocal(t) * 2.0
-    result = np.diag(np.concatenate((norm, np.ones(1))))
-    result[:-1, -1] = (1.0 / values) * 1.0 - 1.0
-    return result
-
-
-def _torch_matmul(a: DoubleArray, b: DoubleArray) -> DoubleArray:
-    """Torch CPU 4x4 float64 product: sequential sums without fused multiply-add."""
-    result = np.zeros((a.shape[0], b.shape[1]))
-    for k in range(a.shape[1]):
-        result = result + a[:, k : k + 1] * b[k : k + 1, :]
-    return result
-
-
 @lru_cache(maxsize=64)
 def base_axis(size: int) -> HostArray:
-    """``affine_grid`` base coordinates: ``torch.linspace(-1, 1)`` scaled for align_corners=False.
-
-    Torch computes element i as fma(step, i, -1) below the midpoint and
-    fma(-step, n - 1 - i, 1) above it; Fractions give that single rounding exactly.
-    """
-    if size <= 1:
-        return np.zeros(1)
-    step = (1.0 - -1.0) / (size - 1)
-    half = size // 2
-    values = [
-        float(Fraction(step) * i + Fraction(-1.0))
-        if i < half
-        else float(Fraction(-step) * (size - i - 1) + Fraction(1.0))
-        for i in range(size)
-    ]
-    result = np.array(values, dtype=np.float64) * (size - 1) / size
+    """Read-only ATen affine-grid coordinates for this output axis."""
+    result = linspace_from_neg_one(size)
     result.setflags(write=False)
     return result
-
-
-def _source_index(coordinate: HostArray, size: int) -> HostArray:
-    """``grid_sampler_compute_source_index``: unnormalize, border clip, int-range guard.
-
-    Clang contracts the unnormalization ``(coordinate + 1) * size - 1`` into one
-    fused multiply-add; a separately rounded product moves near-integer indices.
-    """
-    shifted = np.asarray(coordinate + 1.0, dtype=np.float64)
-    value = _fused_multiply_add_float64(shifted, float(size), -1.0) / 2.0
-    value = np.where(value < 0.0, 0.0, value)  # std::max(value, 0)
-    limit = float(size - 1)
-    value = np.where(value < limit, value, limit)  # std::min(size - 1, value)
-    valid = np.isfinite(value) & (value <= _INT_MAX - 1) & (value >= _INT_MIN)
-    return np.where(valid, value, -100.0)
-
-
-def _fused_multiply_add_float64(a: DoubleArray, b: float, c: float) -> DoubleArray:
-    """Float64 ``a * b + c`` rounded once, without ``math.fma`` (Python 3.13+).
-
-    Dekker's exact product and Knuth's TwoSum carry the exact value; Boldo and
-    Melquiond's round-to-odd tail (IEEE Trans. Computers, 2008) then makes the
-    final addition round correctly.
-    """
-    product = a * b
-    a_high, a_low = _split(a)
-    b_high, b_low = _split(np.asarray(b, dtype=np.float64))
-    product_error = ((a_high * b_high - product) + a_high * b_low + a_low * b_high) + a_low * b_low
-    total, total_error = _two_sum(np.full_like(product, c), product)
-    tail, tail_error = _two_sum(total_error, product_error)
-    even = (tail.view(np.int64) & 1) == 0
-    toward = np.where(tail_error > 0, np.inf, -np.inf)
-    odd = np.where((tail_error != 0) & even, np.nextafter(tail, toward), tail)
-    fused = total + odd
-    return np.where(np.isfinite(fused), fused, product + c)
-
-
-def _split(value: DoubleArray) -> tuple[DoubleArray, DoubleArray]:
-    """Split float64 values into high and low parts for error-free products."""
-    scaled = _VELTKAMP_SPLIT * value
-    high = scaled - (scaled - value)
-    return high, value - high
-
-
-def _two_sum(a: DoubleArray, b: DoubleArray) -> tuple[DoubleArray, DoubleArray]:
-    """Return a float64 sum and its rounding error."""
-    total = a + b
-    b_virtual = total - a
-    return total, (a - (total - b_virtual)) + (b - b_virtual)
-
-
-def _grid_sample(volume: HostArray, theta: HostArray, out_shape: tuple[int, ...]) -> HostArray:
-    """Nearest ``grid_sample(affine_grid(theta))`` for 5D input, border padding,
-    align_corners=False.
-
-    Output voxels are processed in slabs along the first axis; each voxel follows
-    Torch's CPU kernel exactly, including its bounds checks.
-    """
-    sizes = _shape(volume)  # Torch (D, H, W)
-    depth, height, width = (int(value) for value in out_shape)
-    base_w = base_axis(width)[None, None, :]
-    base_h = base_axis(height)[None, :, None]
-    base_d = base_axis(depth)[:, None, None]
-    output = np.empty((volume.shape[0], depth, height, width), dtype=np.float32)
-    rows = max(1, _CHUNK_VOXELS // max(1, height * width))
-    for first in range(0, depth, rows):
-        last = min(depth, first + rows)
-        ix, iy, iz = _grid_coordinates(theta, sizes, (base_w, base_h, base_d[first:last]))
-        output[:, first:last] = _nearest(volume, ix, iy, iz)
-    return output
-
-
-def _grid_coordinates(
-    theta: HostArray,
-    sizes: tuple[int, ...],
-    bases: tuple[HostArray, HostArray, HostArray],
-) -> tuple[HostArray, HostArray, HostArray]:
-    """Border-clipped ``(ix, iy, iz)`` source indices for broadcast ``(w, h, d)`` bases."""
-    base_w, base_h, base_d = bases
-    separable = all(theta[j, k] == 0 for j in range(3) for k in range(3) if j != k)
-    coordinates: list[HostArray] = []
-    for j in range(3):
-        t = theta[j]
-        if separable:
-            grid = bases[j] * t[j] + t[3]
-        else:
-            grid = (base_w * t[0] + base_d * t[2]) + (base_h * t[1] + t[3])
-        coordinates.append(grid)
-    return (
-        _source_index(coordinates[0], sizes[2]),
-        _source_index(coordinates[1], sizes[1]),
-        _source_index(coordinates[2], sizes[0]),
-    )
-
-
-def _axis_indices(
-    theta: HostArray | None, sizes: tuple[int, ...], out_shape: tuple[int, int, int]
-) -> tuple[HostArray, HostArray, HostArray] | None:
-    """``_grid_coordinates`` evaluated once per output axis, when the grid is separable."""
-    depth, height, width = out_shape
-    if theta is None:
-        return (
-            np.arange(depth, dtype=np.float64),
-            np.arange(height, dtype=np.float64),
-            np.arange(width, dtype=np.float64),
-        )
-    if any(theta[j, k] != 0 for j in range(3) for k in range(3) if j != k):
-        return None
-    ix, iy, iz = _grid_coordinates(
-        theta, sizes, (base_axis(width), base_axis(height), base_axis(depth))
-    )
-    return iz, iy, ix
-
-
-def _gather(
-    source: HostArray, z: IntArray, y: IntArray, x: IntArray
-) -> tuple[HostArray, BoolArray]:
-    """Gather clipped voxels and report which indices are inside the source."""
-    sizes = _shape(source)
-    inside = (z >= 0) & (z < sizes[0]) & (y >= 0) & (y < sizes[1]) & (x >= 0) & (x < sizes[2])
-    values = source[
-        :, np.clip(z, 0, sizes[0] - 1), np.clip(y, 0, sizes[1] - 1), np.clip(x, 0, sizes[2] - 1)
-    ]
-    return values, inside
-
-
-def _nearest(source: HostArray, ix: HostArray, iy: HostArray, iz: HostArray) -> HostArray:
-    """Sample nearest voxels and set out-of-grid values to zero."""
-    x, y, z = (np.rint(value).astype(np.int64) for value in (ix, iy, iz))  # std::nearbyint
-    values, inside = _gather(source, z, y, x)
-    return np.where(inside, values, 0)
 
 
 def _orientation(

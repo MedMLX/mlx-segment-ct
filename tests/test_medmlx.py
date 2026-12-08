@@ -507,3 +507,30 @@ def test_segment_full_networks_end_to_end_on_metal(
     )
     assert fast["details"]["precision"] == "fast-fp16"
     validate_outputs(fast)
+
+
+def test_streamed_score_labels_preserve_coverage_ties_and_small_positive_scores() -> None:
+    """Two planes with a half-depth target exercise coverage and source-order rounding."""
+    from mlx_segment_ct.bundle_transforms import RestorationGrid
+
+    rng = np.random.default_rng(19)
+    ids = np.array([8, 2, 61, 7, 3, 11], dtype=np.float32)
+    scores = rng.standard_normal((ids.size, 2, 88, 88), dtype=np.float32)
+    scores[2, 1, 8:12] = np.nan
+    scores[:, :, 14] = 0
+    scores[3, 0, 14] = np.nextafter(np.float32(0), np.float32(1))
+    scores[:, :, 20] = 1
+    axes = (np.array([0, 0.5, 1]), np.arange(88), np.arange(88))
+    grid = RestorationGrid((3, 88, 88), np.eye(4), (2, 88, 88), (2, 88, 88), None, np.eye(4), axes)
+    restorer = ScoreRestorer(grid, ids.astype(int).tolist())
+    restorer.add_plane(0, scores[:, 0])
+    restorer.add_plane(1, scores[:, 1])
+    actual, _ = restorer.finish()
+
+    covered = np.isfinite(scores[:, 1]).all(axis=0)
+    middle = scores[:, 0] * np.float32(0.5) + scores[:, 1] * np.float32(0.5)
+    middle[:, ~covered] = scores[:, 0, ~covered]
+    samples = np.stack((scores[:, 0], middle, scores[:, 1]), axis=1)
+    expected = np.where(samples.max(axis=0) > 0, ids[samples.argmax(axis=0)], np.float32(0))
+    expected[2, ~covered] = np.nan
+    np.testing.assert_array_equal(actual[0], expected)

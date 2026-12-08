@@ -26,6 +26,8 @@ from dataclasses import dataclass, replace
 from itertools import pairwise
 
 import numpy as np
+from medmlx_core.metal_resample import CoveredScorePair
+from numpy.typing import NDArray
 
 from mlx_segment_ct._types import BoolArray, DoubleArray, FloatArray, HostArray, IntArray
 from mlx_segment_ct.bundle_transforms import RestorationGrid
@@ -258,13 +260,24 @@ class ScoreRestorer:
         )
         step = max(1, min(_CHUNK_VOXELS, _GATHER_VALUES // max(1, active.size)))
 
+        ids = self._ids[active]
+        # On M5 Max the plane upload pays off around 32K mixed class scores.
+        # Sparse boundaries on wide planes can cost more to transfer than to sample.
+        min_points = max(512, pair[0].covered.size // 32)
+        device_pair: CoveredScorePair | None = None
+
         def interpolate(p0: HostArray, p1: HostArray, p2: HostArray) -> FloatArray:
+            nonlocal device_pair
+            use_device = ids.size >= 4 and p0.size >= min_points and ids.size * p0.size >= 32_768
+            if use_device and device_pair is None:
+                device_pair = CoveredScorePair(values[0], values[1], ids)
             return self._mixed(
                 bucket - 1,
                 (p0, p1, p2),
                 (pair[0].covered, pair[1].covered),
                 (values[0], values[1]),
-                self._ids[active],
+                ids,
+                device_pair if use_device else None,
             )
 
         if self._axis_buckets is not None:
@@ -327,6 +340,7 @@ class ScoreRestorer:
         covered: tuple[BoolArray, BoolArray],
         values: tuple[FloatArray, FloatArray],
         ids: FloatArray,
+        device_pair: CoveredScorePair | None,
     ) -> FloatArray:
         """Interpolate covered neighbor scores, renormalized; NaN if the nearest is uncovered."""
         size_y, size_z = self._grid.preprocessed_shape[1:]
@@ -344,25 +358,40 @@ class ScoreRestorer:
         ys = (_clip(y0, size_y), _clip(y0 + 1, size_y))
         zs = (_clip(z0, size_z), _clip(z0 + 1, size_z))
         corners = tuple(tuple(y * size_z + z for z in zs) for y in ys)
-        total = np.zeros((ids.size, p0.size), dtype=np.float32)
-        weight_sum = np.zeros(p0.size, dtype=np.float32)
-        for dx, wx in ((0, 1 - fx), (1, fx)):
-            for dy, wy in ((0, 1 - fy), (1, fy)):
-                for dz, wz in ((0, 1 - fz), (1, fz)):
-                    y, z = ys[dy], zs[dz]
-                    usable = covered[dx][y, z]
-                    weight = np.where(usable, wx * wy * wz, 0).astype(np.float32)
-                    # The gather owns its output, so scale it in place.
-                    weighted = np.take(values[dx], corners[dy][dz], axis=1)
-                    weighted *= weight
-                    total += weighted
-                    del weighted
-                    weight_sum += weight
-        with np.errstate(divide="ignore", invalid="ignore"):
-            total /= weight_sum
-        total[:, ~nearest_covered] = 0
-        labels = _decide(total.T, ids)
+        indices = np.asarray(corners, dtype=np.uint32).reshape(4, -1)
+        weights = np.stack([
+            np.where(covered[dx][ys[dy], zs[dz]], wx * wy * wz, 0).astype(np.float32)
+            for dx, wx in ((0, 1 - fx), (1, fx))
+            for dy, wy in ((0, 1 - fy), (1, fy))
+            for dz, wz in ((0, 1 - fz), (1, fz))
+        ])
+        if device_pair is not None:
+            labels = device_pair.labels(indices, weights)
+            uncertain = np.isnan(labels) & nearest_covered
+            if uncertain.any():
+                labels[uncertain] = _weighted_labels(
+                    values, indices[:, uncertain], weights[:, uncertain], ids
+                )
+        else:
+            labels = _weighted_labels(values, indices, weights, ids)
         return np.where(nearest_covered, labels, np.float32(np.nan)).astype(np.float32)
+
+
+def _weighted_labels(
+    values: tuple[FloatArray, FloatArray], indices: NDArray[np.uint32],
+    weights: FloatArray, ids: FloatArray,
+) -> FloatArray:
+    """Source-order float32 interpolation for small prompts and exceptional Metal lanes."""
+    total = np.zeros((ids.size, weights.shape[1]), dtype=np.float32)
+    weight_sum = np.zeros(weights.shape[1], dtype=np.float32)
+    for k, weight in enumerate(weights):
+        weighted = np.take(values[k // 4], indices[k % 4], axis=1)
+        weighted *= weight
+        total += weighted
+        weight_sum += weight
+    with np.errstate(divide="ignore", invalid="ignore"):
+        total /= weight_sum
+    return _decide(total.T, ids)
 
 
 def _decide(scores: FloatArray, ids: FloatArray) -> FloatArray:
