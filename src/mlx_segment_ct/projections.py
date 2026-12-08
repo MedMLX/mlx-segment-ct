@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 from medmlx_core.typing import MlxRuntime
@@ -9,7 +10,8 @@ from medmlx_core.typing import MlxRuntime
 if TYPE_CHECKING:
     from mlx.core import array
 
-_PROJECT = """uint i = thread_position_in_grid.x;
+_PROJECT = """const uint ROWS = dims[0];
+uint i = thread_position_in_grid.x;
 if (i >= ROWS * 48) return;
 uint row = i / 48, channel = i % 48;
 if (LINEAR && ROWS < 12) {
@@ -26,7 +28,8 @@ if (LINEAR && ROWS < 12) {
 }
 // Accelerate seeds bias in full 32-column tiles. Its transpose-layout
 // pointwise GEMM also seeds the interior 64-row tiles; edge tiles add it last.
-uint interior_end = 16 + ((ROWS - 16) / 64) * 64;
+uint tail = ROWS > 16 ? ROWS - 16 : 0;
+uint interior_end = 16 + (tail / 64) * 64;
 bool seed_bias = channel < 32 || (!LINEAR && row >= 16 && row < interior_end);
 float total = seed_bias ? B[channel] : 0.0f;
 for (uint k = 0; k < 48; ++k) {
@@ -36,6 +39,11 @@ for (uint k = 0; k < 48; ++k) {
 uint output = LINEAR ? i : channel * ROWS + row;
 Y[output] = seed_bias ? total : total + B[channel];
 """
+
+
+@lru_cache(maxsize=64)
+def _dims_array(mx: MlxRuntime, rows: int) -> array:
+    return mx.array([rows], dtype=mx.uint32)
 
 
 class Projections:
@@ -53,7 +61,7 @@ class Projections:
         self.mx = mx
         self.kernel = mx.fast.metal_kernel(
             name="vista_arm_projection",
-            input_names=["X", "W", "B"],
+            input_names=["X", "W", "B", "dims"],
             output_names=["Y"],
             source=_PROJECT,
             header="#pragma clang fp contract(off)\n",
@@ -68,9 +76,10 @@ class Projections:
         ``bias`` is ``(48,)``. The result has the shape of ``values``. Shapes
         and dtypes are caller requirements and are not checked before dispatch.
         """
+        rows = values.size // 48
         return self.kernel(
-            inputs=[values, weight, bias],
-            template=[("ROWS", values.size // 48), ("LINEAR", linear)],
+            inputs=[values, weight, bias, _dims_array(self.mx, rows)],
+            template=[("LINEAR", linear)],
             grid=(values.size, 1, 1),
             threadgroup=(256, 1, 1),
             output_shapes=[tuple(values.shape)],

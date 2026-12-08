@@ -26,14 +26,13 @@ from mlx_segment_ct._types import (
     HostArray,
     PatchCoordinates,
     PointPredictor,
-    StandInRuntime,
 )
 from mlx_segment_ct.mlx_point_window import connected_components_combine, update_point_to_patch
 from mlx_segment_ct.streaming import stream_scores
 
 if TYPE_CHECKING:
     from mlx.core import array
-    from oracle_types import GraphMetadata, NumericFixtures
+    from oracle_types import GraphMetadata, NumericFixtures, StandInRuntime
 
 HOST = cast("StandInRuntime[HostArray, type[np.float32]]", HostArrays)
 

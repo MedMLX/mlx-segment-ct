@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 from fixture_inputs import AutomaticModelStand
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError, ModelExecutionError
+from medmlx_core.geometry import linspace_from_neg_one
 from medmlx_core.outputs import validate_outputs
 from medmlx_core.typing import MlxRuntime
 from reference_support import (
@@ -33,12 +34,9 @@ from mlx_segment_ct._types import (
     CoordinatePredictor,
     HostArray,
     Metrics,
-    NiftiImage,
-    NiftiRuntime,
     RollingMetricsBuilder,
 )
 from mlx_segment_ct.bundle_transforms import (
-    base_axis,
     load_volume,
     preprocess,
     save_label_map,
@@ -63,6 +61,8 @@ if TYPE_CHECKING:
         GeometryMetadata,
         GridMetadata,
         NumericFixtures,
+        OracleNiftiImage,
+        OracleNiftiRuntime,
         RawRunner,
         RequestsMetadata,
         SegmentMetadata,
@@ -89,10 +89,10 @@ def write_nifti(path: Path, raw: HostArray) -> Path:
 
 def save_volume(path: Path, data: HostArray, affine: HostArray, *, coded: bool = True) -> Path:
     """Create and save an image with the supplied data and affine."""
-    image = cast("NiftiImage", nib.Nifti1Image(data, affine))
+    image = cast("OracleNiftiImage", nib.Nifti1Image(data, affine))
     image.set_qform(affine, code=1 if coded else 0)
     image.set_sform(affine, code=1 if coded else 0)
-    cast("NiftiRuntime", nib).save(image, str(path))
+    cast("OracleNiftiRuntime", nib).save(image, str(path))
     return path
 
 
@@ -216,6 +216,15 @@ def test_ctmr_preprocessing_matches_upstream(name: str, tmp_path: Path) -> None:
     assert np.array_equal(prepared.affine, data[f"{name}::affine"])
 
 
+def test_singleton_trailing_channel_preserves_ct_grid(tmp_path: Path) -> None:
+    data = np.arange(60, dtype=np.float32).reshape(3, 4, 5)
+    affine = np.diag([1.5, -2.0, 3.0, 1.0])
+    source = save_volume(tmp_path / "ct.nii.gz", data[..., None], affine)
+    volume, grid = load_volume(source)
+    np.testing.assert_array_equal(volume, data[None])
+    np.testing.assert_array_equal(grid, affine)
+
+
 def test_affine_grid_base_matches_torch() -> None:
     """Compare normalized base grid coordinates with Torch recordings."""
     # Torch's linspace rounds each element once (a fused multiply-add); a plain
@@ -223,8 +232,8 @@ def test_affine_grid_base_matches_torch() -> None:
     data, info = load_fixture("medmlx_grid")
     for size in cast("GridMetadata", info)["sizes"]:
         expected = data[f"base_{size}"]
-        assert np.array_equal(base_axis(size), expected), size
-        assert base_axis(size).dtype == expected.dtype == np.float64
+        assert np.array_equal(linspace_from_neg_one(size), expected), size
+        assert linspace_from_neg_one(size).dtype == expected.dtype == np.float64
 
 
 @pytest.mark.parametrize("name", GEOMETRIES)

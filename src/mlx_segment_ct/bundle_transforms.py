@@ -25,42 +25,45 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from fractions import Fraction
-from functools import lru_cache
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal, Protocol, cast
 
 import nibabel as nib
 import numpy as np
 from medmlx_core.errors import InvalidInputError
-from medmlx_core.geometry import linspace_from_neg_one
 from medmlx_core.metal_resample import sample_volume
 from medmlx_core.transforms import (
     ResamplePlan,
     axis_codes,
     foreground_box,
     orient,
+    orientation_transform,
     resample_plan,
     scale_intensity_range,
     spacing,
 )
-from medmlx_core.volumes import save_nifti
-from nibabel import orientations
-from nibabel.filebasedimages import ImageFileError
-from nibabel.spatialimages import HeaderDataError
+from medmlx_core.volumes import read_monai_volume, save_nifti
 
 from mlx_segment_ct._types import (
     DoubleArray,
     FloatArray,
     HostArray,
     IntArray,
-    NiftiHeader,
-    NiftiImage,
-    NiftiRuntime,
-    OrientationRuntime,
 )
 
-nifti_api = cast("NiftiRuntime", nib)
-orientation_api = cast("OrientationRuntime", orientations)
+
+class _NiftiLabelImage(Protocol):
+    def set_sform(self, affine: HostArray, code: int | None = None) -> None: ...
+    def set_qform(self, affine: HostArray, code: int | None = None) -> None: ...
+    def to_filename(self, filename: str | Path) -> None: ...
+    def to_stream(self, io_obj: object) -> None: ...
+    def set_filename(self, filename: str) -> None: ...
+    @property
+    def dataobj(self) -> object: ...
+
+
+class _Nifti1Constructor(Protocol):
+    def __call__(self, dataobj: HostArray, affine: HostArray) -> _NiftiLabelImage: ...
 
 AFFINE_TOL = 1e-3
 RESAMPLE_SPACING = (1.5, 1.5, 1.5)
@@ -130,8 +133,8 @@ class Preprocessed:
         to_preprocessed = np.rint(np.linalg.solve(self.affine, self.oriented_from))
         start = _translate([-value for value in self.cropped.start])
         # The affine ``invert`` resamples from: oriented back, then uncropped.
-        _, resampled_affine = _orientation(
-            self.affine, _shape(self.image), nifti_api.aff2axcodes(self.oriented_from)
+        resampled_affine = _reorient_affine(
+            self.affine, _shape(self.image), axis_codes(self.oriented_from)
         )
         if any(self.cropped.start) or self.cropped.end != self.cropped.source_shape:
             resampled_affine = resampled_affine @ start
@@ -201,45 +204,22 @@ class RestorationGrid:
 
 
 def load_volume(path: Path) -> tuple[FloatArray, DoubleArray]:
-    """``LoadImaged(image_only=True)`` and ``EnsureChannelFirstd`` via NibabelReader.
+    """``LoadImaged(image_only=True)`` and ``EnsureChannelFirstd`` via ``read_monai_volume``.
 
-    Accepts a 3D NIfTI-1/2 image or a 4D image with one trailing channel.
-    Returns the float32 (1, X, Y, Z) array and the float64 affine. Header
-    spatial units must be millimeters or unknown, with unknown assumed to mean
-    millimeters. Explicit meter or micron units are rejected rather than rescaled.
-    The affine is checked for finiteness and invertibility, but image voxel values
-    are not checked for finiteness here.
+    Reads a 3D NIfTI-1/2 volume, optionally with one trailing channel. Header
+    spatial units must be millimeters or unknown (code 0 or 2), with unknown
+    assumed to mean millimeters; explicit meter or micron units are rejected.
+    Returns the float32 ``(1, X, Y, Z)`` array and float64 affine.
     """
-    try:
-        image = nifti_api.load(str(path))
-    except (OSError, EOFError, ValueError, ImageFileError, HeaderDataError) as exc:
-        raise InvalidInputError(f"NV-Segment-CT cannot read NIfTI {path}: {exc}") from exc
-    if not isinstance(image, nib.Nifti1Image | nib.Nifti2Image):
-        raise InvalidInputError(f"NV-Segment-CT requires a NIfTI image: {path}")
-    image = _correct_nifti_header_if_necessary(cast("NiftiImage", image))
-    try:
-        spatial_units, _ = image.header.get_xyzt_units()
-    except KeyError as exc:
-        raise InvalidInputError(f"NV-Segment-CT has an invalid NIfTI unit code: {path}") from exc
-    if spatial_units not in ("mm", "unknown"):
+    volume = read_monai_volume(path, role="NV-Segment-CT", allow_singleton_channel=True)
+    unit_code = int(volume.header["xyzt_units"]) & 0x07
+    if unit_code not in (0, 2):
+        spatial_units = {1: "meter", 3: "micron"}.get(unit_code, str(unit_code))
         raise InvalidInputError(
             f"NV-Segment-CT spatial units are {spatial_units!r}; convert the affine "
             "and header to millimeters before inference"
         )
-    affine = np.array(image.affine, copy=True)
-    header = image.header.as_byteswapped("<") if _swappable(image.header) else image.header
-    dim = header["dim"]
-    spatial_shape = list(dim[1:])[: max(min(int(dim[0]), 3), 1)]
-    data = np.asanyarray(image.dataobj).astype(np.float32)
-    if len(spatial_shape) != 3 or data.ndim not in (3, 4):
-        raise InvalidInputError(f"NV-Segment-CT requires a 3D CT volume: {path} {data.shape}")
-    # EnsureChannelFirst: no channel axis for 3D data, channel-last otherwise.
-    data = data[None] if data.ndim == len(spatial_shape) else np.moveaxis(data, -1, 0)
-    if data.shape[0] != 1:
-        raise InvalidInputError(f"NV-Segment-CT requires one image channel: {path} {data.shape}")
-    if not np.isfinite(affine).all() or np.linalg.det(affine[:3, :3]) == 0:
-        raise InvalidInputError(f"NV-Segment-CT requires an invertible finite affine: {path}")
-    return data, affine
+    return volume.data[None], volume.affine
 
 
 def preprocess(
@@ -328,6 +308,9 @@ def scale_intensity_percentiles(image: HostArray) -> HostArray:
     return np.clip(scaled, np.float32(0), np.float32(1)).astype(np.float32)
 
 
+_FLOAT32_OVERFLOW = Fraction((1 << 128) - (1 << 103))
+
+
 def monai_percentile(values: HostArray, q: int) -> np.float32:
     """MONAI 1.6.0 ``percentile`` of a float32 Torch tensor, as a float32 value.
 
@@ -338,6 +321,8 @@ def monai_percentile(values: HostArray, q: int) -> np.float32:
     multiply-add).
     """
     flat = np.asarray(values, dtype=np.float32).ravel()
+    if flat.size == 0:
+        raise ValueError("monai_percentile requires a non-empty array")
     if flat.size > NUMPY_PERCENTILE_VOXELS:
         return np.float32(np.percentile(flat, q))
     ordered = np.sort(flat)
@@ -358,12 +343,23 @@ def _fused_multiply_add(a: np.float32, b: np.float32, c: np.float32) -> np.float
     if not np.isfinite([a, b, c]).all():
         return np.float32(a * b + c)
     exact = Fraction(float(a)) * Fraction(float(b)) + Fraction(float(c))
-    nearest = np.float32(float(exact))  # at most one float32 step from the exact result
-    candidates = (
-        np.nextafter(nearest, np.float32(-np.inf)),
-        nearest,
-        np.nextafter(nearest, np.float32(np.inf)),
-    )
+    if exact >= _FLOAT32_OVERFLOW:
+        return np.float32(np.inf)
+    if exact <= -_FLOAT32_OVERFLOW:
+        return np.float32(-np.inf)
+    with np.errstate(over="ignore"):
+        nearest = np.float32(float(exact))  # at most one float32 step from the exact result
+        if np.isinf(nearest):
+            nearest = np.float32(np.copysign(np.finfo(np.float32).max, float(exact)))
+        candidates = tuple(
+            value
+            for value in (
+                np.nextafter(nearest, np.float32(-np.inf)),
+                nearest,
+                np.nextafter(nearest, np.float32(np.inf)),
+            )
+            if np.isfinite(value)
+        )
     return min(
         candidates,
         key=lambda value: (abs(Fraction(float(value)) - exact), int(value.view(np.int32)) & 1),
@@ -379,32 +375,22 @@ def save_label_map(path: Path, labels: HostArray, affine: DoubleArray) -> None:
     """
     data = np.asarray(labels)
     data = data[0] if data.ndim == 4 and data.shape[0] == 1 else data
-    image = nifti_api.Nifti1Image(data.astype(np.float32, copy=False), affine)
+    image = cast("_Nifti1Constructor", nib.Nifti1Image)(data.astype(np.float32, copy=False), affine)
     image.set_sform(affine, code=1)
     image.set_qform(affine, code=1)
-    save_nifti(image, path)
+    save_nifti(cast("nib.Nifti1Image", image), path)
 
 
-@lru_cache(maxsize=64)
-def base_axis(size: int) -> HostArray:
-    """Read-only ATen affine-grid coordinates for this output axis."""
-    result = linspace_from_neg_one(size)
-    result.setflags(write=False)
-    return result
-
-
-def _orientation(
-    affine: DoubleArray, shape: tuple[int, int, int], axcodes: tuple[str | None, ...]
-) -> tuple[HostArray, DoubleArray]:
-    # Returns the nibabel orientation transform (per axis: source axis, flip) and the affine
-    # of the reoriented volume.
-    """Compute the voxel-axis reorientation and its updated affine."""
-    affine_ = _to_affine_nd(affine)
-    source = nifti_api.io_orientation(affine_)
-    target = orientation_api.axcodes2ornt(axcodes[:3], labels=None)
-    ornt = orientation_api.ornt_transform(source, target)
-    xform = orientation_api.inv_ornt_aff(ornt, shape)
-    return ornt, np.asarray(affine, dtype=np.float64) @ xform
+def _reorient_affine(
+    affine: DoubleArray, shape: tuple[int, int, int], axcodes: str
+) -> DoubleArray:
+    """Compute the reoriented voxel-to-world affine via ``orientation_transform``."""
+    ornt = orientation_transform(affine, axcodes)
+    undo_reorder = np.eye(4)[[*(int(axis) for axis in ornt[:, 0]), 3], :]
+    undo_flip = np.diag([*(float(flip) for flip in ornt[:, 1]), 1.0])
+    center = -(np.asarray(shape, dtype=np.float64) - 1) / 2.0
+    undo_flip[:3, 3] = ornt[:, 1] * center - center
+    return np.asarray(affine, dtype=np.float64) @ np.dot(undo_flip, undo_reorder)
 
 
 def _translate(shift: list[int] | tuple[int, ...]) -> DoubleArray:
@@ -417,70 +403,3 @@ def _translate(shift: list[int] | tuple[int, ...]) -> DoubleArray:
 def _shape(volume: HostArray) -> tuple[int, int, int]:
     """Return the three spatial dimensions of a channels-first volume."""
     return (int(volume.shape[1]), int(volume.shape[2]), int(volume.shape[3]))
-
-
-def _to_affine_nd(affine: DoubleArray) -> DoubleArray:
-    # Embed the leading rotation/zoom block and translation in a 4x4 identity.
-    """Embed spatial rotation and translation in a 4x4 affine."""
-    matrix = np.array(affine, dtype=np.float64, copy=True)
-    result = np.eye(4, dtype=np.float64)
-    size = max(min(3, len(matrix) - 1), 1)
-    result[:size, :size] = matrix[:size, :size]
-    if size > 1:
-        result[:size, -1] = matrix[:size, -1]
-    return result
-
-
-def _affine_to_spacing(affine: DoubleArray, rank: int = 3) -> DoubleArray:
-    """Compute per-axis voxel spacing from an affine."""
-    block = np.asarray(affine[:rank, :rank], dtype=float)
-    spacing = np.sqrt(np.sum(block * block, axis=0))
-    spacing[spacing == 0] = 1.0
-    return spacing
-
-
-def _swappable(header: NiftiHeader) -> bool:
-    """Return whether the NIfTI header can be converted to little endian."""
-    try:
-        header.as_byteswapped("<")
-    except ValueError:
-        return False
-    return True
-
-
-def _correct_nifti_header_if_necessary(image: NiftiImage) -> NiftiImage:
-    """MONAI's reader fix-up: make pixdim agree with the affine, preferring a matching form."""
-    if image.header.get("dim") is None:
-        return image
-    dim = image.header["dim"][0]
-    if dim >= 5:
-        return image
-    pixdim = np.asarray(image.header.get_zooms())[:dim]
-    if np.allclose(pixdim, _affine_to_spacing(image.affine, dim)):
-        return image
-    return _rectify_header_sform_qform(image)
-
-
-def _rectify_header_sform_qform(image: NiftiImage) -> NiftiImage:
-    # Keep the sform (then qform) if its voxel sizes match pixdim; else copy the other form
-    # over it when that one matches; otherwise reset pixdim from the affine.
-    """Make header forms and spacing consistent, preferring matching forms."""
-    d = image.header["dim"][0]
-    pixdim = np.asarray(image.header.get_zooms())[:d]
-    sform, qform = image.get_sform(), image.get_qform()
-    sform_mismatch = not np.allclose(_affine_to_spacing(sform, d), pixdim)
-    qform_mismatch = not np.allclose(_affine_to_spacing(qform, d), pixdim)
-    if image.header["sform_code"] != 0:
-        if not sform_mismatch:
-            return image
-        if not qform_mismatch:
-            image.set_sform(image.get_qform())
-            return image
-    if image.header["qform_code"] != 0:
-        if not qform_mismatch:
-            return image
-        if not sform_mismatch:
-            image.set_qform(image.get_sform())
-            return image
-    image.header.set_zooms(_affine_to_spacing(image.affine, d))
-    return image

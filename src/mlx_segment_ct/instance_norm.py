@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+from functools import lru_cache
 from itertools import count
 from math import prod
 from typing import TYPE_CHECKING, Literal
@@ -24,14 +25,15 @@ float2 accumulate(float2 total, float value) {
 """
 _SOURCES = {
     "sum": (
-        ["X", "MEAN"],
+        ["X", "MEAN", "dims"],
         ["TOTAL"],
         """
+        const uint GROUPS = dims[0], TILES = dims[2], N = dims[3];
         uint i = thread_position_in_grid.x;
         if (i >= GROUPS * TILES) return;
         uint g = i / TILES, start = (i % TILES) * 256;
         float2 total = float2(0);
-        for (uint j = start; j < min(start + 256, uint(N)); ++j) {
+        for (uint j = start; j < min(start + 256, N); ++j) {
             float x = X[g * N + j];
             if (VARIANCE) { float delta = x - MEAN[g]; x = delta * delta; }
             total = accumulate(total, x);
@@ -40,9 +42,10 @@ _SOURCES = {
         """,
     ),
     "mean": (
-        ["TOTAL"],
+        ["TOTAL", "dims"],
         ["MEAN"],
         """
+        const uint GROUPS = dims[0], TILES = dims[2], N = dims[3];
         uint g = thread_position_in_grid.x;
         if (g >= GROUPS) return;
         float2 total = float2(0);
@@ -56,9 +59,10 @@ _SOURCES = {
         """,
     ),
     "coeff": (
-        ["TOTAL", "MEAN", "W", "B", "EPS"],
+        ["TOTAL", "MEAN", "W", "B", "EPS", "dims"],
         ["SCALE", "BIAS"],
         """
+        const uint GROUPS = dims[0], CHANNELS = dims[1], TILES = dims[2], N = dims[3];
         uint g = thread_position_in_grid.x;
         if (g >= GROUPS) return;
         float2 total = float2(0);
@@ -78,9 +82,10 @@ _SOURCES = {
         """,
     ),
     "affine": (
-        ["X", "SCALE", "BIAS", "RESIDUAL"],
+        ["X", "SCALE", "BIAS", "RESIDUAL", "dims"],
         ["Y"],
         """
+        const uint GROUPS = dims[0], N = dims[3];
         uint i = thread_position_in_grid.x;
         if (i >= GROUPS * N) return;
         uint g = i / N;
@@ -94,6 +99,13 @@ _SOURCES = {
         """,
     ),
 }
+
+
+@lru_cache(maxsize=64)
+def _dims_array(
+    mx: MlxRuntime, groups: int, channels: int, tiles: int, size: int
+) -> array:
+    return mx.array([groups, channels, tiles, size], dtype=mx.uint32)
 
 
 class InstanceNorm:
@@ -139,17 +151,16 @@ class InstanceNorm:
         size = prod(values.shape[2:])
         groups = batch * channels
         tiles = (size + 255) // 256
-        constants = {"GROUPS": groups, "CHANNELS": channels, "TILES": tiles, "N": size}
+        dims = _dims_array(self.mx, groups, channels, tiles, size)
 
         def run(
             name: str, inputs: list[array], shape: tuple[int, ...], *, variance: bool = False
         ) -> list[array]:
             """Dispatch one instance-normalization kernel for the selected layout."""
-            template: list[tuple[str, int | bool]] = [
-                *constants.items(),
-                ("VARIANCE", variance),
-            ]
-            if name == "affine":
+            template: list[tuple[str, int | bool]] = []
+            if name == "sum":
+                template.append(("VARIANCE", variance))
+            elif name == "affine":
                 template.extend(
                     [
                         ("ACTIVATION", ("none", "relu", "leaky_relu").index(activation)),
@@ -157,7 +168,7 @@ class InstanceNorm:
                     ]
                 )
             return self.kernels[name](
-                inputs=inputs,
+                inputs=[*inputs, dims],
                 template=template,
                 grid=(groups * tiles if name == "sum" else prod(shape), 1, 1),
                 threadgroup=(256, 1, 1),

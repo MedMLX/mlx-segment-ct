@@ -13,8 +13,12 @@ from typing import TYPE_CHECKING, NotRequired, Protocol, TypedDict
 import numpy as np
 from numpy.typing import DTypeLike, NDArray
 
+from mlx_segment_ct._types import ArrayBoundary
+
 if TYPE_CHECKING:
-    from mlx_segment_ct._types import RunResult
+    from mlx.core import Dtype
+
+    from mlx_segment_ct._types import ArrayValue, NumericScalar, RunResult
 
 HostArray = NDArray[
     np.bool_
@@ -153,6 +157,13 @@ class OracleNiftiImage(Protocol):
     """
 
     @property
+    def shape(self) -> tuple[int, ...]:
+        """Return the image shape."""
+        ...
+    def get_data_dtype(self) -> np.dtype[np.generic]:
+        """Return the stored image data dtype."""
+        ...
+    @property
     def affine(self) -> HostArray:
         """Return the image voxel-to-world affine."""
         ...
@@ -193,6 +204,9 @@ class OracleNiftiRuntime(Protocol):
     def load(self, filename: str) -> object:
         """Load an image from a path."""
         ...
+    def save(self, img: OracleNiftiImage, filename: str) -> None:
+        """Write an image to a path."""
+        ...
 
 
 class RequestsMetadata(TypedDict):
@@ -224,3 +238,31 @@ class SeededGraphMetadata(TypedDict):
 
     weight_shapes: dict[str, list[int]]
     weight_seed: int
+
+
+class StandInRuntime[ArrayT, DtypeT](ArrayBoundary[ArrayT], Protocol):
+    @property
+    def float32(self) -> DtypeT:
+        """Return the injected runtime float32 dtype."""
+        ...
+
+    def sum(self, a: ArrayT, /) -> ArrayT | NumericScalar:
+        """Sum the supplied array values."""
+        ...
+
+
+type Float32Dtype = Dtype | type[np.float32]
+
+
+class Float32Cast[ArrayT, DtypeT](Protocol):
+    def astype(self, dtype: DtypeT) -> ArrayT:
+        """Convert the array to the requested dtype."""
+        ...
+
+
+class NumericArrayArithmetic[ArrayT](Protocol):
+    """Native and NumPy arrays accept corresponding arrays and NumPy scalars."""
+
+    def __add__(self, other: ArrayValue | NumericScalar | float, /) -> ArrayT:
+        """Add an array or scalar to the native values."""
+        ...

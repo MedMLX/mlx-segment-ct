@@ -8,17 +8,16 @@ they do not replace either runtime or claim complete upstream API coverage.
 
 from __future__ import annotations
 
-import io
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from os import PathLike
 from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, Required, TypedDict
 
 import numpy as np
 from medmlx_core.outputs import RunResult as _RunResult
-from numpy.typing import DTypeLike, NDArray
+from numpy.typing import NDArray
 
 if TYPE_CHECKING:
-    from mlx.core import Dtype, array
+    from mlx.core import array
 
 type Checkpoint = Literal["NV-Segment-CT", "NV-Segment-CTMR"]
 type ModelId = Literal["mlx-segment-ct", "mlx-segment-ctmr"]
@@ -47,7 +46,6 @@ IntArray = NDArray[np.int64]
 BoolArray = NDArray[np.bool_]
 type ArrayValue = array | HostArray
 type NumericInput = bool | int | float | ArrayValue | Sequence[NumericInput]
-type ArrayTree = array | Sequence[ArrayTree] | Mapping[str, ArrayTree]
 type PatchCoordinates = Sequence[Sequence[slice]]
 
 
@@ -223,142 +221,6 @@ class RunArguments(TypedDict, total=False):
     restoration: Restoration
 
 
-class NiftiHeader(Protocol):
-    @property
-    def binaryblock(self) -> bytes:
-        """Return the binary image header."""
-        ...
-
-    def __getitem__(self, key: str) -> HostArray:
-        """Read a named image header field."""
-        ...
-
-    def get(self, key: str) -> HostArray | None:
-        """Return a named header field if present."""
-        ...
-
-    def get_zooms(self) -> tuple[float, ...]:
-        """Return voxel spacing from the image header."""
-        ...
-
-    def set_zooms(self, zooms: Sequence[float] | HostArray) -> None:
-        """Set voxel spacing in the image header."""
-        ...
-
-    def get_xyzt_units(self) -> tuple[str, str]:
-        """Return the declared spatial and temporal units."""
-        ...
-
-    def as_byteswapped(self, endianness: str | None = None) -> NiftiHeader:
-        """Return a header with the requested byte order."""
-        ...
-
-
-class NiftiArrayProxy(Protocol):
-    """File-backed NIfTI data supports conversion without ndarray methods."""
-
-    def __array__(self, dtype: DTypeLike | None = None) -> NDArray[np.generic]:
-        """Convert the lazy image data proxy to a host array."""
-        ...
-
-
-class NiftiImage(Protocol):
-    @property
-    def shape(self) -> tuple[int, ...]:
-        """Return the image dimensions."""
-        ...
-
-    def get_data_dtype(self) -> np.dtype[NumericScalar]:
-        """Return the stored image data dtype."""
-        ...
-
-    @property
-    def header(self) -> NiftiHeader:
-        """Return the image header."""
-        ...
-
-    @property
-    def affine(self) -> DoubleArray:
-        """Return the voxel-to-world affine."""
-        ...
-
-    @property
-    def dataobj(self) -> HostArray | NiftiArrayProxy:
-        """Return the image array or lazy data proxy."""
-        ...
-
-    def get_sform(self) -> DoubleArray:
-        """Return the stored sform affine."""
-        ...
-
-    def get_qform(self) -> DoubleArray:
-        """Return the stored qform affine."""
-        ...
-
-    def set_sform(self, affine: HostArray, code: int | None = None) -> None:
-        """Set the sform affine and optional code."""
-        ...
-
-    def set_qform(self, affine: HostArray, code: int | None = None) -> None:
-        """Set the qform affine and optional code."""
-        ...
-
-    def to_filename(self, filename: str | PathLike[str]) -> None:
-        """Write the image to a path using its format."""
-        ...
-
-    def to_stream(self, io_obj: io.IOBase) -> None:
-        """Serialize the complete single-file NIfTI to a stream."""
-        ...
-
-    def set_filename(self, filename: str) -> None:
-        """Record the file path on the image's file map."""
-        ...
-
-
-class NiftiConstructor(Protocol):
-    def __call__(self, dataobj: HostArray, affine: HostArray) -> NiftiImage:
-        """Construct a NIfTI image from data and affine."""
-        ...
-
-
-class NiftiRuntime(Protocol):
-    @property
-    def Nifti1Image(self) -> NiftiConstructor:
-        """Return the NIfTI-1 image constructor."""
-        ...
-
-    def load(self, filename: str) -> object:
-        """Load an image from a path."""
-        ...
-
-    def save(self, img: NiftiImage, filename: str) -> None:
-        """Write an image to a path."""
-        ...
-
-    def aff2axcodes(self, aff: HostArray) -> tuple[str | None, ...]:
-        """Determine spatial axis codes from an affine."""
-        ...
-
-    def io_orientation(self, affine: HostArray) -> DoubleArray:
-        """Determine voxel-axis orientation from an affine."""
-        ...
-
-
-class OrientationRuntime(Protocol):
-    def axcodes2ornt(self, axcodes: tuple[str | None, ...], labels: None = None) -> DoubleArray:
-        """Convert axis codes to an orientation transform."""
-        ...
-
-    def ornt_transform(self, start_ornt: DoubleArray, end_ornt: DoubleArray) -> DoubleArray:
-        """Compute the transform between orientations."""
-        ...
-
-    def inv_ornt_aff(self, ornt: DoubleArray, shape: Sequence[int]) -> DoubleArray:
-        """Return the inverse voxel affine for an orientation and shape."""
-        ...
-
-
 class RollingMetrics(TypedDict):
     patch_seconds: list[float]
     padded_shape: list[int]
@@ -397,26 +259,6 @@ class SlidingWindowNamespace(Protocol):
         ...
 
 
-class StandInRuntime[ArrayT, DtypeT](ArrayBoundary[ArrayT], Protocol):
-    @property
-    def float32(self) -> DtypeT:
-        """Return the injected runtime float32 dtype."""
-        ...
-
-    def sum(self, a: ArrayT, /) -> ArrayT | NumericScalar:
-        """Sum the supplied array values."""
-        ...
-
-
-type Float32Dtype = Dtype | type[np.float32]
-
-
-class Float32Cast[ArrayT, DtypeT](Protocol):
-    def astype(self, dtype: DtypeT) -> ArrayT:
-        """Convert the array to the requested dtype."""
-        ...
-
-
 class RollingMetricsBuilder(TypedDict):
     patch_seconds: NotRequired[list[float]]
     padded_shape: NotRequired[list[int]]
@@ -427,15 +269,3 @@ class RollingMetricsBuilder(TypedDict):
     count_buffer_bytes: NotRequired[int]
     label_buffer_bytes: NotRequired[int]
     accumulator_dtype: NotRequired[str]
-
-
-class NumericArrayArithmetic[ArrayT](Protocol):
-    """Native and NumPy arrays accept corresponding arrays and NumPy scalars.
-
-    MLX 0.32.5 accepts the NumPy reduction scalars used by host-injected point
-    fixtures; its bundled array operator declaration omits those scalar types.
-    """
-
-    def __add__(self, other: ArrayValue | NumericScalar | float, /) -> ArrayT:
-        """Add an array or scalar to the native values."""
-        ...

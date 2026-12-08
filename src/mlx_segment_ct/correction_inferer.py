@@ -35,18 +35,21 @@ def _get_window_idx(
     size: int,
     center_only: bool,
     margin: int,
-) -> tuple[list[float], list[float]]:
-    """Choose centered or margin-offset window bounds around a click."""
+) -> tuple[list[int], list[int]]:
+    """Choose centered or margin-offset integer window bounds around a click."""
     if p - roi // 2 < 0:
         left, right = 0, roi
-    elif p + roi // 2 > size:
+    elif p + (roi - roi // 2) > size:
         left, right = size - roi, size
     else:
-        left, right = int(p) - roi // 2, int(p) + roi // 2
+        left = int(p) - roi // 2
+        right = left + roi
     if center_only:
         return [left], [right]
-    left_most, right_most = max(0, p - roi + margin), min(size, p + roi - margin)
-    return [left_most, right_most - roi, left], [left_most + roi, right_most, right]
+    max_start = max(0, size - roi)
+    left_most = min(max(0, int(p - roi + margin)), max_start)
+    right_start = min(max(0, min(size, int(p + roi - margin)) - roi), max_start)
+    return [left_most, right_start, left], [left_most + roi, right_start + roi, right]
 
 
 def point_based_window_inferer[ArrayT: ArrayValue](
@@ -72,8 +75,6 @@ def point_based_window_inferer[ArrayT: ArrayValue](
     Padding is constant zero, coverage is binary (overlaps sum, not average),
     and untouched voxels keep previous logits, or NaN when no previous mask.
     Only array data is returned; affine/meta restoration belongs to the caller.
-    The released ROIs have even dimensions. For an odd ROI dimension, a centered
-    interior window spans ``2 * (roi // 2)`` voxels, one fewer than the ROI.
 
     Args:
         inputs: image, ``(1, C, X, Y, Z)``.

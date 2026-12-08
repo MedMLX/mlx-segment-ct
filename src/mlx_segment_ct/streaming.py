@@ -22,7 +22,7 @@ from mlx_segment_ct._types import (
 )
 
 if TYPE_CHECKING:
-    from medmlx_core.typing import MlxRuntime
+    from medmlx_core.typing import IndexedUpdates, MlxRuntime
     from mlx.core import array
 
 _METAL_SLAB_MAX_BYTES = 4 * 1024**3
@@ -119,8 +119,11 @@ def centered_padding(shape: Sequence[int], roi: Sequence[int]) -> list[tuple[int
 
 def window_starts(size: int, patch: int, overlap: float) -> list[int]:
     """Place windows on a padded axis, pulling the final window back to the edge."""
+    from medmlx_core.sliding_window import dense_patch_slices
+
     step = patch if patch == size else max(int(patch * (1 - overlap)), 1)
-    return [min(i * step, size - patch) for i in range((size - patch + step - 1) // step + 1)]
+    slices = dense_patch_slices((size,), (patch,), (step,), return_slice=False)
+    return [bounds[0][0] for bounds in slices]
 
 
 def ring_slices(start: int, length: int, depth: int) -> list[tuple[slice, slice]]:
@@ -226,6 +229,7 @@ def _stream_scores_metal(
     finalized: Callable[[int, HostArray, HostArray], None] | None,
     metrics: Metrics | RollingMetricsBuilder | None,
     mx: MlxRuntime,
+    score_strips: Sequence[tuple[slice, Callable[[int, HostArray], None]]] = (),
 ) -> None:
     """Blend and reduce/export axis-0 ring slabs directly on Metal."""
     from medmlx_core.sliding_window import INVALID_LABEL, reduce_label_slab
@@ -291,6 +295,12 @@ def _stream_scores_metal(
         for offset, plane in enumerate(range(lo, hi)):
             finalized(plane, norm_host[offset], count_host[offset])
 
+    def emit_strips(lo: int, norm_slab: array) -> None:
+        norm_host = np.asarray(norm_slab, dtype=np.float32)
+        for region, consume in score_strips:
+            for offset, plane in enumerate(range(lo, lo + norm_host.shape[0])):
+                consume(plane, norm_host[offset, :, region, :])
+
     with ThreadPoolExecutor(max_workers=1) as host:
         try:
             for index, (origin, patches) in enumerate(groups):
@@ -317,32 +327,20 @@ def _stream_scores_metal(
                         if weights_mx is not None:
                             block = block * weights_mx
                         tr = mx.transpose(block, (1, 0, 2, 3))
-                        slices_list = ring_slices(origin, depth, depth)
-                        score_updates = [
-                            (target, scores_mx[(target, classes, *spatial[1:])] + tr[source])
-                            for source, target in slices_list
-                        ]
-                        if (
-                            counts_mx is not None
-                            and weights_mx is not None
-                            and classes.start == 0
-                        ):
-                            count_updates = [
-                                (target, counts_mx[(target, *spatial[1:])] + weights_mx[source])
-                                for source, target in slices_list
-                            ]
-                            mx.eval(*(u for _, u in score_updates), *(u for _, u in count_updates))
-                            for target, updated in score_updates:
-                                scores_mx[(target, classes, *spatial[1:])] = updated
-                            for target, updated in count_updates:
-                                counts_mx[(target, *spatial[1:])] = updated
-                            del count_updates
-                        else:
-                            mx.eval(*(u for _, u in score_updates))
-                            for target, updated in score_updates:
-                                scores_mx[(target, classes, *spatial[1:])] = updated
+                        for source, target in ring_slices(origin, depth, depth):
+                            scores_mx = cast("IndexedUpdates", scores_mx.at)[
+                                (target, classes, *spatial[1:])
+                            ].add(tr[source])
+                            if (
+                                counts_mx is not None
+                                and weights_mx is not None
+                                and classes.start == 0
+                            ):
+                                counts_mx = cast("IndexedUpdates", counts_mx.at)[
+                                    (target, *spatial[1:])
+                                ].add(weights_mx[source])
                         channel = end_channel
-                        del prediction, block, tr, score_updates
+                        del prediction, block, tr
                     if channel != channels:
                         raise ValueError(
                             "NV patch output does not match its admitted channel/spatial shape"
@@ -406,6 +404,14 @@ def _stream_scores_metal(
                             host.submit(finalize_chunk, lo, hi, norm_slab, count_slab, lbl_slab)
                         )
                         del norm_slab, lbl_slab
+                    elif score_strips:
+                        norm_slab = scores_slice / count_slab[:, None, :, :]
+                        slab_bad = mx.logical_not(mx.all(mx.isfinite(norm_slab)))
+                        any_invalid_mx = mx.logical_or(any_invalid_mx, slab_bad)
+                        mx.eval(norm_slab, any_invalid_mx)
+                        drain()
+                        queued.append(host.submit(emit_strips, lo, norm_slab))
+                        del norm_slab, slab_bad
                     else:
                         norm_slab = scores_slice / count_slab[:, None, :, :]
                         slab_bad = mx.logical_not(mx.all(mx.isfinite(norm_slab)))
@@ -554,7 +560,6 @@ def stream_scores[ArrayT: ArrayValue](
     labels = np.empty(padded, dtype=label_dtype(class_ids)) if reduce_labels else None
     if (
         hasattr(mx, "fast")
-        and not score_strips
         and depth * channels * padded[1] * padded[2] * 4 <= _METAL_SLAB_MAX_BYTES
     ):
         _stream_scores_metal(
@@ -572,6 +577,7 @@ def stream_scores[ArrayT: ArrayValue](
             finalized,
             metrics,
             cast("MlxRuntime", mx),
+            score_strips=score_strips,
         )
         if labels is None:
             return None

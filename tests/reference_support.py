@@ -12,13 +12,17 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
     from mlx.core import array
-    from oracle_types import FixtureMetadata, HostArray, NumericFixtures
+    from oracle_types import (
+        FixtureMetadata,
+        HostArray,
+        NumericFixtures,
+        OracleNiftiImage,
+        OracleNiftiRuntime,
+    )
 
     from mlx_segment_ct._types import (
         ArrayBoundary,
         ArrayValue,
-        NiftiImage,
-        NiftiRuntime,
         NumericInput,
     )
 
@@ -162,11 +166,11 @@ class HostArrays:
         return 0
 
 
-def load_nifti(path: str | Path) -> NiftiImage:
+def load_nifti(path: str | Path) -> OracleNiftiImage:
     """Load and type-check a recorded NIfTI image."""
-    image = cast("NiftiRuntime", nib).load(str(path))
+    image = cast("OracleNiftiRuntime", nib).load(str(path))
     assert isinstance(image, nib.Nifti1Image | nib.Nifti2Image)
-    return cast("NiftiImage", image)
+    return cast("OracleNiftiImage", image)
 
 
 def empty_weights(*args: object, **kwargs: object) -> dict[str, HostArray]:

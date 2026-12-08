@@ -41,9 +41,9 @@ if TYPE_CHECKING:
 
 import numpy as np
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError, ModelExecutionError
-from medmlx_core.files import output_targets, publish
+from medmlx_core.files import input_file, output_targets, publish
 from medmlx_core.outputs import artifact
-from medmlx_core.weights import weights_file, weights_revision
+from medmlx_core.weights import load_tensors, weights_file, weights_revision
 
 from mlx_segment_ct.labels import CT_RULES, InteractivePrompt, LabelRules, Prompt, label_rules
 
@@ -584,7 +584,13 @@ def _segment(
     roi_size, intensity = bundle_settings(rules)
     label_ids = plan.label_ids or None
     class_ids = class_ids_for_prompt(label_ids, rules, modality)
-    weights = load_weights(mx, weights_dir / AUTOMATIC_WEIGHTS, required_shapes())
+    weights = load_weights(
+        mx,
+        weights_dir / AUTOMATIC_WEIGHTS,
+        required_shapes(),
+        model_id="mlx-segment-ctmr" if rules.checkpoint == "NV-Segment-CTMR" else "mlx-segment-ct",
+        label=rules.checkpoint,
+    )
     try:
         model = (
             AutomaticModel(weights, class_ids, mx=mx)
@@ -610,11 +616,16 @@ def _segment(
     restorer = (
         ScoreRestorer(prepared.restoration_grid(), class_ids) if restoration == "scores" else None
     )
+    padded_h = max(inputs.shape[3], roi_size[1])
+    padded_w = max(inputs.shape[4], roi_size[2])
+    slab_bytes = len(class_ids) * roi_size[0] * padded_h * padded_w * 4
+    use_metal_slab = hasattr(mx, "fast") and slab_bytes <= 4 * 1024**3
     # Large all-class projections can retire transverse strips independently on
-    # separable grids. The plane consumer also handles padded and oblique grids.
+    # separable CPU grids when Metal slab streaming is unavailable.
     score_strips = (
         restorer.row_strips(window_starts(inputs.shape[3], roi_size[1], 0.25), roi_size[1])
         if restorer is not None
+        and not use_metal_slab
         and len(class_ids) > CLASS_BLOCK_SIZE
         and inputs.shape[3] > roi_size[1]
         and all(n >= r for n, r in zip(inputs.shape[2:], roi_size, strict=True))
@@ -628,9 +639,6 @@ def _segment(
     # projections leave a second score block with the host stitcher.
     feature_bytes = FEATURES * prod(roi_size) * np.dtype(np.float32).itemsize
     window_buffers = 6 if len(class_ids) > CLASS_BLOCK_SIZE else 4
-    padded_h = max(inputs.shape[3], roi_size[1])
-    padded_w = max(inputs.shape[4], roi_size[2])
-    slab_bytes = len(class_ids) * roi_size[0] * padded_h * padded_w * 4
     slab_budget = slab_bytes if not score_strips and slab_bytes <= 4 * 1024**3 else 0
     caller_limit = mx.get_memory_limit()
     budget = mx.get_active_memory() + window_buffers * feature_bytes + slab_budget
@@ -830,9 +838,7 @@ def _parse_label_id(value: object) -> int:
 
 def _nifti_file(value: str | os.PathLike[str], name: str) -> Path:
     """Make a NIfTI input path absolute, expanding ``~`` but keeping links, and validate it."""
-    path = Path(value).expanduser().absolute()
-    if not path.is_file():
-        raise InvalidInputError(f"Missing NV-Segment-CT {name}: {path}")
+    path = input_file(name, value).absolute()
     if not path.name.endswith((".nii", ".nii.gz")):
         raise InvalidInputError(f"NV-Segment-CT {name} must be a NIfTI .nii or .nii.gz: {path}")
     return path
@@ -880,25 +886,16 @@ def _check_tensors(
 
 
 def load_weights(
-    mx: MlxRuntime, path: Path, shapes: dict[str, tuple[int, ...]]
+    mx: MlxRuntime,
+    path: Path,
+    shapes: dict[str, tuple[int, ...]],
+    *,
+    model_id: ModelId = "mlx-segment-ct",
+    label: str = "NV-Segment-CT",
 ) -> dict[str, array]:
-    """Load exactly the automatic graph, FP32.
-
-    Raises ``AssetNotReadyError`` for an unreadable file, unexpected or missing
-    tensors, or a tensor with the wrong shape or dtype.
-    """
-    weights = _read_safetensors(mx, path)
-    unexpected = sorted(weights.keys() - shapes.keys())
-    if unexpected:
-        raise AssetNotReadyError(
-            f"NV-Segment-CT {path.name} has tensors outside the automatic graph, "
-            f"e.g. {unexpected[0]}",
-            reason=f"mismatched {path.name}",
-            hint=_WEIGHTS_HINT,
-        )
-    _check_tensors(mx, path, weights, shapes)
-    mx.eval(weights)
-    return weights
+    """Load exactly the automatic graph, FP32, via ``medmlx_core.weights.load_tensors``."""
+    del mx
+    return load_tensors(path, model_id=model_id, label=label, shapes=shapes)
 
 
 def _load_point_weights(
@@ -910,24 +907,21 @@ def _load_point_weights(
 
     automatic_path = directory / AUTOMATIC_WEIGHTS
     extra_path = directory / CORRECTION_WEIGHTS
-    automatic = _read_safetensors(mx, automatic_path)
     if include_automatic:
-        shapes = required_shapes()
-        if automatic.keys() != shapes.keys():
-            raise AssetNotReadyError(
-                "NV-Segment-CT automatic.safetensors does not match the automatic graph",
-                reason="mismatched automatic.safetensors", hint=_WEIGHTS_HINT,
-            )
-        _check_tensors(mx, automatic_path, automatic, shapes)
-    extra = _read_safetensors(mx, extra_path)
-    additional = additional_shapes()
-    if extra.keys() != additional.keys():
-        raise AssetNotReadyError(
-            "NV-Segment-CT correction.safetensors does not match the point graph",
-            reason="mismatched correction.safetensors",
-            hint=_WEIGHTS_HINT,
+        automatic = load_tensors(
+            automatic_path,
+            model_id="mlx-segment-ct",
+            label="NV-Segment-CT",
+            shapes=required_shapes(),
         )
-    _check_tensors(mx, extra_path, extra, additional)
+    else:
+        automatic = _read_safetensors(mx, automatic_path)
+    extra = load_tensors(
+        extra_path,
+        model_id="mlx-segment-ct",
+        label="NV-Segment-CT",
+        shapes=additional_shapes(),
+    )
     shared = {name: shape for name, shape in correction_shapes().items() if name not in extra}
     _check_tensors(mx, automatic_path, automatic, shared)
     weights = {

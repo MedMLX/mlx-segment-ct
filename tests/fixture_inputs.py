@@ -6,15 +6,15 @@ from collections.abc import Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
-    from oracle_types import HostArray
-
-    from mlx_segment_ct._types import (
-        ArrayValue,
+    from oracle_types import (
         Float32Cast,
         Float32Dtype,
+        HostArray,
         NumericArrayArithmetic,
         StandInRuntime,
     )
+
+    from mlx_segment_ct._types import ArrayValue
 
 import numpy as np
 

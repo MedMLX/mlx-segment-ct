@@ -13,8 +13,10 @@ from medmlx_core.nax_conv import (
     nax_available,
     nax_conv3d,
     nax_conv3d_beneficial,
+    nax_eligible,
 )
 from medmlx_core.precision import Float32Operators
+from medmlx_core.small_channel_conv import small_channel_conv3d, small_channel_conv3d_eligible
 from medmlx_core.typing import MlxRuntime
 
 from mlx_segment_ct._types import ArrayValue, Precision
@@ -82,6 +84,7 @@ class FeatureModel:
         x: array,
         prefix: str,
         *,
+        stride: int = 1,
         affine: array | None = None,
         activation: PackActivation = "none",
         residual: array | None = None,
@@ -93,6 +96,15 @@ class FeatureModel:
             bias = self._zero_bias(int(weight.shape[0]))
         if self.precision == "fast-fp16":
             x_in = x if x.dtype == self.mx.float16 else x.astype(self.mx.float16)
+            res_in = (
+                None
+                if residual is None
+                else (
+                    residual
+                    if residual.dtype == self.mx.float16
+                    else residual.astype(self.mx.float16)
+                )
+            )
             packed = self._packed_cache.get(
                 weight, layout="ncdhw", dtype=self.mx.float16, mx=self.mx
             )
@@ -101,9 +113,10 @@ class FeatureModel:
                 packed,
                 bias,
                 layout="ncdhw",
+                stride=stride,
                 affine=affine,
                 activation=activation,
-                residual=residual,
+                residual=res_in,
                 mx=self.mx,
             )
             return out.astype(self.mx.float32) if cast_output_fp32 else out
@@ -113,6 +126,7 @@ class FeatureModel:
             packed,
             bias,
             layout="ncdhw",
+            stride=stride,
             affine=affine,
             activation=activation,
             residual=residual,
@@ -143,36 +157,47 @@ class FeatureModel:
         """Return four encoder skips and its deepest feature map in source axis order."""
         self.validate_image(image)
         x = self.conv(image, "image_encoder.encoder.conv_init")
+        keep_fp16 = self._use_nax and self.precision == "fast-fp16"
+        if keep_fp16:
+            x = x.astype(self.mx.float16)
         skips: list[array] = []
         for stage, count in enumerate(BLOCKS_DOWN):
             prefix = f"image_encoder.encoder.layers.{stage}"
             for block in range(count):
-                x = self.residual(x, f"{prefix}.blocks.{block}")
+                x = self.residual(
+                    x, f"{prefix}.blocks.{block}", cast_output_fp32=not keep_fp16
+                )
                 # Start evaluating each block so the lazy graph stays short.
                 self.mx.async_eval(x)
             if stage < 4:
                 skips.append(x)
-                x = self.conv(x, f"{prefix}.downsample", stride=2)
+                x = self.conv(
+                    x, f"{prefix}.downsample", stride=2, cast_output_fp32=not keep_fp16
+                )
         return (*skips, x)
 
     def decode_features(self, pyramid: tuple[array, ...]) -> array:
         """Decode a shared trunk pyramid using this model's own upsampling branch."""
         x = pyramid[-1]
+        if x.dtype != self.mx.float32:
+            x = x.astype(self.mx.float32)
         skips = list(pyramid[:-1])
         # Standalone calls can release consumed skips; joint inference retains
         # its own pyramid only until the second branch has consumed it.
         del pyramid
         for stage in range(4):
             prefix = f"image_encoder.{self.branch}.{stage}"
-            x = self.upsamples[stage](x, skip=skips.pop())
+            skip = skips.pop()
+            if skip.dtype != self.mx.float32:
+                skip = skip.astype(self.mx.float32)
+            x = self.upsamples[stage](x, skip=skip)
             x = self.residual(x, f"{prefix}.blocks.0")
-            self.mx.async_eval(x)
         prefix = f"image_encoder.{self.branch}.3.head"
         return self.projections(
             x, self.weights[f"{prefix}.weight"], self.weights[f"{prefix}.bias"], linear=False
         )
 
-    def residual(self, x: array, prefix: str) -> array:
+    def residual(self, x: array, prefix: str, *, cast_output_fp32: bool = True) -> array:
         """Pre-activation residual block: (InstanceNorm, ReLU, conv) twice, added to ``x``."""
         if self._use_nax:
             channels = int(x.shape[1])
@@ -181,7 +206,10 @@ class FeatureModel:
             if native_group_norm_eligible(x, channels) and nax_conv3d_beneficial(
                 spatial, channels, channels, fused=True, dtype_bits=dtype_bits
             ):
-                x_contig = self.mx.contiguous(x)
+                x_in = (
+                    x if x.dtype == self.mx.float16 else x.astype(self.mx.float16)
+                ) if self.precision == "fast-fp16" else x
+                x_contig = self.mx.contiguous(x_in)
                 affine1 = group_norm_affine(
                     x_contig,
                     self.weights[f"{prefix}.norm1.weight"],
@@ -211,11 +239,17 @@ class FeatureModel:
                     affine=affine2,
                     activation="relu",
                     residual=x_contig,
-                    cast_output_fp32=True,
+                    cast_output_fp32=cast_output_fp32,
                 )
-        y = self.conv(self.norm(x, f"{prefix}.norm1", activation="relu"), f"{prefix}.conv1")
+        x_fp32 = x if x.dtype == self.mx.float32 else x.astype(self.mx.float32)
+        y = self.conv(self.norm(x_fp32, f"{prefix}.norm1", activation="relu"), f"{prefix}.conv1")
         y = self.conv(self.norm(y, f"{prefix}.norm2", activation="relu"), f"{prefix}.conv2")
-        return x + y
+        out = x_fp32 + y
+        return (
+            out.astype(self.mx.float16)
+            if not cast_output_fp32 and self.precision == "fast-fp16"
+            else out
+        )
 
     def image_mapping(self, x: array, prefix: str) -> array:
         """Two convs, each followed by a parameter-free InstanceNorm and leaky ReLU; ``x`` is
@@ -257,14 +291,46 @@ class FeatureModel:
         bias = self.weights[f"{prefix}.bias"] if prefix else self.mx.zeros((channels,))
         return self.instance_norm(x, weight, bias, activation=activation, residual=residual)
 
-    def conv(self, x: array, prefix: str, *, padding: int = 1, stride: int = 1) -> array:
+    def conv(
+        self,
+        x: array,
+        prefix: str,
+        *,
+        padding: int = 1,
+        stride: int = 1,
+        cast_output_fp32: bool = True,
+    ) -> array:
         """Apply a named convolution using the selected native operators."""
-        return self.operators.conv(
-            x,
-            self.weights[f"{prefix}.weight"],
-            self.weights.get(f"{prefix}.bias"),
-            padding=padding,
-            stride=stride,
+        weight = self.weights[f"{prefix}.weight"]
+        bias = self.weights.get(f"{prefix}.bias")
+        if small_channel_conv3d_eligible(x, weight, layout="ncdhw", padding=padding, stride=stride):
+            out = small_channel_conv3d(x, weight, bias, layout="ncdhw", mx=self.mx)
+            return (
+                out.astype(self.mx.float16)
+                if not cast_output_fp32 and self.precision == "fast-fp16"
+                else out
+            )
+        if self._use_nax and padding == 1 and nax_eligible(weight, layout="ncdhw"):
+            spatial = (int(x.shape[2]), int(x.shape[3]), int(x.shape[4]))
+            in_channels, out_channels = int(weight.shape[1]), int(weight.shape[0])
+            dtype_bits = 16 if self.precision == "fast-fp16" else 32
+            if stride == 2 or nax_conv3d_beneficial(
+                spatial,
+                in_channels,
+                out_channels,
+                stride=stride,
+                fused=False,
+                dtype_bits=dtype_bits,
+            ):
+                return self._nax_conv(
+                    x, prefix, stride=stride, cast_output_fp32=cast_output_fp32
+                )
+        x_fp32 = x if x.dtype == self.mx.float32 else x.astype(self.mx.float32)
+        out = self.operators.conv(x_fp32, weight, bias, padding=padding, stride=stride)
+        return (
+            out.astype(self.mx.float16)
+            if not cast_output_fp32 and self.precision == "fast-fp16"
+            else out
         )
 
     def linear(self, x: array, prefix: str) -> array:
@@ -340,7 +406,7 @@ class AutomaticModel(FeatureModel):
         """Compute the two post-mapping blocks once for all class projections."""
         for index in range(2):
             features = self.image_mapping(features, f"class_head.image_post_mapping.{index}.layer")
-            self.mx.async_eval(features)
+        self.mx.async_eval(features)
         return features
 
     def _project_classes(self, features: array, embedding: array) -> array:

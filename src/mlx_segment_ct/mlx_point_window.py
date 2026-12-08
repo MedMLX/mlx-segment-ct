@@ -121,9 +121,10 @@ def connected_components_combine(
     is also modified in place.
     """
     selected = logits[mapping_index]
+    spatial_limits = np.asarray(selected.shape[2:]) - 1
     inside: list[int] = []
     for i in range(selected.shape[0]):
-        coords = point_coords[i].round().astype(int)
+        coords = np.clip(point_coords[i].round().astype(int), 0, spatial_limits)
         inside.append(int(np.any([selected[i, 0, p[0], p[1], p[2]] > 0 for p in coords])))
     inside_array = np.array(inside).reshape(-1, 1, 1, 1, 1)
     nan_mask = np.isnan(selected)
