@@ -6,7 +6,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from math import prod
 from typing import TYPE_CHECKING, Literal, cast
 
-from medmlx_core.group_norm import group_norm_affine, native_group_norm_eligible
+from medmlx_core.group_norm import group_norm_affine, native_group_norm, native_group_norm_eligible
 from medmlx_core.nax_conv import (
     PackActivation,
     PackedWeightCache,
@@ -60,6 +60,7 @@ class FeatureModel:
         self.precision: Precision = precision
         self._use_nax = precision != "float32" and nax_available(mx)
         self._packed_cache = PackedWeightCache()
+        self._ones: dict[int, array] = {}
         self._zero_biases: dict[int, array] = {}
         self.upsamples = {
             stage: AutomaticUpsample(
@@ -71,6 +72,13 @@ class FeatureModel:
         self.instance_norm = InstanceNorm(mx)
         self.gelu = Gelu(mx)
         self.projections = Projections(mx)
+
+    def _ones_weight(self, channels: int) -> array:
+        weight = self._ones.get(channels)
+        if weight is None:
+            weight = self.mx.ones((channels,), dtype=self.mx.float32)
+            self._ones[channels] = weight
+        return weight
 
     def _zero_bias(self, channels: int) -> array:
         bias = self._zero_biases.get(channels)
@@ -87,6 +95,7 @@ class FeatureModel:
         stride: int = 1,
         affine: array | None = None,
         activation: PackActivation = "none",
+        leaky_slope: float = 0.01,
         residual: array | None = None,
         cast_output_fp32: bool = True,
     ) -> array:
@@ -116,6 +125,7 @@ class FeatureModel:
                 stride=stride,
                 affine=affine,
                 activation=activation,
+                leaky_slope=leaky_slope,
                 residual=res_in,
                 mx=self.mx,
             )
@@ -129,6 +139,7 @@ class FeatureModel:
             stride=stride,
             affine=affine,
             activation=activation,
+            leaky_slope=leaky_slope,
             residual=residual,
             mx=self.mx,
         )
@@ -191,7 +202,10 @@ class FeatureModel:
             if skip.dtype != self.mx.float32:
                 skip = skip.astype(self.mx.float32)
             x = self.upsamples[stage](x, skip=skip)
+            del skip
             x = self.residual(x, f"{prefix}.blocks.0")
+            if stage >= 2:
+                self.mx.eval(x)
         prefix = f"image_encoder.{self.branch}.3.head"
         return self.projections(
             x, self.weights[f"{prefix}.weight"], self.weights[f"{prefix}.bias"], linear=False
@@ -251,13 +265,47 @@ class FeatureModel:
             else out
         )
 
-    def image_mapping(self, x: array, prefix: str) -> array:
+    def image_mapping(self, x: array, prefix: str, *, cast_output_fp32: bool = True) -> array:
         """Two convs, each followed by a parameter-free InstanceNorm and leaky ReLU; ``x`` is
         added after the second norm and before its activation."""
         if self._use_nax:
             channels = int(x.shape[1])
             spatial = (int(x.shape[2]), int(x.shape[3]), int(x.shape[4]))
             dtype_bits = 16 if self.precision == "fast-fp16" else 32
+            if native_group_norm_eligible(x, channels) and nax_conv3d_beneficial(
+                spatial, channels, channels, fused=True, dtype_bits=dtype_bits
+            ):
+                x_in = (
+                    (x if x.dtype == self.mx.float16 else x.astype(self.mx.float16))
+                    if self.precision == "fast-fp16"
+                    else x
+                )
+                x_contig = self.mx.contiguous(x_in)
+                ones = self._ones_weight(channels)
+                zeros = self._zero_bias(channels)
+                y = self._nax_conv(x_contig, f"{prefix}.conv1.conv", cast_output_fp32=False)
+                affine1 = group_norm_affine(y, ones, zeros, groups=channels, eps=1e-5, mx=self.mx)
+                z = self._nax_conv(
+                    y,
+                    f"{prefix}.conv2.conv",
+                    affine=affine1,
+                    activation="leaky_relu",
+                    leaky_slope=0.01,
+                    cast_output_fp32=False,
+                )
+                out_dtype = self.mx.float32 if cast_output_fp32 else x_contig.dtype
+                return native_group_norm(
+                    z,
+                    ones,
+                    zeros,
+                    groups=channels,
+                    eps=1e-5,
+                    activation="leaky_relu",
+                    leaky_slope=0.01,
+                    residual=x_contig,
+                    output_dtype=out_dtype,
+                    mx=self.mx,
+                )
             if nax_conv3d_beneficial(
                 spatial, channels, channels, fused=False, dtype_bits=dtype_bits
             ):
@@ -266,15 +314,26 @@ class FeatureModel:
                     None,
                     activation="leaky_relu",
                 )
-                return self.norm(
+                out = self.norm(
                     self._nax_conv(self.mx.contiguous(y), f"{prefix}.conv2.conv"),
                     None,
                     activation="leaky_relu",
                     residual=x,
                 )
-        y = self.norm(self.conv(x, f"{prefix}.conv1.conv"), None, activation="leaky_relu")
-        return self.norm(
-            self.conv(y, f"{prefix}.conv2.conv"), None, activation="leaky_relu", residual=x
+                return (
+                    out.astype(self.mx.float16)
+                    if not cast_output_fp32 and self.precision == "fast-fp16"
+                    else out
+                )
+        x_fp32 = x if x.dtype == self.mx.float32 else x.astype(self.mx.float32)
+        y = self.norm(self.conv(x_fp32, f"{prefix}.conv1.conv"), None, activation="leaky_relu")
+        out = self.norm(
+            self.conv(y, f"{prefix}.conv2.conv"), None, activation="leaky_relu", residual=x_fp32
+        )
+        return (
+            out.astype(self.mx.float16)
+            if not cast_output_fp32 and self.precision == "fast-fp16"
+            else out
         )
 
     def norm(
@@ -287,8 +346,8 @@ class FeatureModel:
     ) -> array:
         """Normalize NCDHW values and fuse the caller's ordered affine epilogue."""
         channels = x.shape[1]
-        weight = self.weights[f"{prefix}.weight"] if prefix else self.mx.ones((channels,))
-        bias = self.weights[f"{prefix}.bias"] if prefix else self.mx.zeros((channels,))
+        weight = self.weights[f"{prefix}.weight"] if prefix else self._ones_weight(channels)
+        bias = self.weights[f"{prefix}.bias"] if prefix else self._zero_bias(channels)
         return self.instance_norm(x, weight, bias, activation=activation, residual=residual)
 
     def conv(
@@ -404,9 +463,17 @@ class AutomaticModel(FeatureModel):
 
     def _class_features(self, features: array) -> array:
         """Compute the two post-mapping blocks once for all class projections."""
+        keep_fp16 = self._use_nax and self.precision == "fast-fp16"
         for index in range(2):
-            features = self.image_mapping(features, f"class_head.image_post_mapping.{index}.layer")
-        self.mx.async_eval(features)
+            features = self.image_mapping(
+                features,
+                f"class_head.image_post_mapping.{index}.layer",
+                cast_output_fp32=(index == 1) or not keep_fp16,
+            )
+            if index == 0:
+                self.mx.eval(features)
+            else:
+                self.mx.async_eval(features)
         return features
 
     def _project_classes(self, features: array, embedding: array) -> array:
