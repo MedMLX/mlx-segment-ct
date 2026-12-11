@@ -1,18 +1,18 @@
 <div align="center">
 
-# mlx-segment-ct
+# MLX-Segment-CT
 
 Segment CT anatomy automatically or with anatomy names and clicks, using NVIDIA VISTA-3D in native MLX.
 
-[![PyPI](https://img.shields.io/pypi/v/mlx-segment-ct)](https://pypi.org/project/mlx-segment-ct/)
-[![Python](https://img.shields.io/pypi/pyversions/mlx-segment-ct)](https://pypi.org/project/mlx-segment-ct/)
+[![PyPI](https://img.shields.io/pypi/v/mlx-segment-ct?color=555555)](https://pypi.org/project/mlx-segment-ct/)
+[![Python](https://img.shields.io/pypi/pyversions/mlx-segment-ct?color=555555)](https://pypi.org/project/mlx-segment-ct/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/mlx-segment-ct.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/mlx-segment-ct/blob/v0.4.3/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-555555)](https://github.com/MedMLX/mlx-segment-ct/blob/v0.4.3/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
-[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/vista3d-ct-mlx)
+[![Hugging Face](https://img.shields.io/badge/Hugging_Face-weights-555555)](https://huggingface.co/MedMLX/vista3d-ct-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
 
-[CT weights](https://huggingface.co/MedMLX/vista3d-ct-mlx) · [CTMR weights](https://huggingface.co/MedMLX/vista3d-ctmr-mlx) · [MedMLX](https://github.com/MedMLX/medmlx)
+[Model guide](https://medmlx.org/models/mlx-segment-ct/) · [CT weights](https://huggingface.co/MedMLX/vista3d-ct-mlx) · [CTMR weights](https://huggingface.co/MedMLX/vista3d-ctmr-mlx) · [Original model](https://github.com/NVIDIA-Medtech/NV-Segment-CTMR)
 
 <img src="https://raw.githubusercontent.com/MedMLX/mlx-segment-ct/main/docs/showcase.webp" alt="VISTA-3D CT segmentation with rotating 3D anatomy and axial slices" width="100%">
 
