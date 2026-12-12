@@ -35,6 +35,7 @@ from mlx_segment_ct._types import (
     RollingMetricsBuilder,
 )
 from mlx_segment_ct.bundle_transforms import monai_percentile
+from mlx_segment_ct.instance_norm import InstanceNorm
 from mlx_segment_ct.mlx_point_window import connected_components_combine
 from mlx_segment_ct.projections import Projections
 from mlx_segment_ct.streaming import ring_slices, stream_scores, window_starts
@@ -54,6 +55,25 @@ _window_idx_fn = cast(
 
 class _TrackedArray(np.ndarray[tuple[int, ...], np.dtype[np.float32]]):
     """Weakref-capable float32 ndarray subclass for verifying prompt patch release."""
+
+
+@pytest.mark.parametrize("width", [1, 5, 7, 8])
+def test_normalized_halo_matches_explicit_padding(mx: MlxRuntime, width: int) -> None:
+    """The affine writes zeros outside the activation, even with bias and residual."""
+    rng = np.random.default_rng(128)
+    shape = (2, 3, 9, 7, width)
+    # Offset the input by one float to exercise unaligned loads and tile tails.
+    raw = rng.standard_normal(1 + int(np.prod(shape)), dtype=np.float32)
+    values = mx.reshape(native(mx, raw)[1:], shape)
+    weight = native(mx, rng.standard_normal(3, dtype=np.float32))
+    bias = native(mx, rng.standard_normal(3, dtype=np.float32))
+    norm = InstanceNorm(mx)
+    plain = norm(values, weight, bias, activation="leaky_relu", residual=values)
+    halo = norm(values, weight, bias, activation="leaky_relu", residual=values, padded=True)
+    mx.eval(plain, halo)
+    reference = cast("HostArray", np.asarray(plain))
+    expected = np.pad(reference, ((0, 0), (0, 0), (1, 1), (1, 1), (1, 1)))
+    np.testing.assert_array_equal(np.asarray(halo).view(np.uint32), expected.view(np.uint32))
 
 
 def _dense_upsample_reference(

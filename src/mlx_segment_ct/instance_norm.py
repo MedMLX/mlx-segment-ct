@@ -33,7 +33,16 @@ _SOURCES = {
         if (i >= GROUPS * TILES) return;
         uint g = i / TILES, start = (i % TILES) * 256;
         float2 total = float2(0);
-        for (uint j = start; j < min(start + 256, N); ++j) {
+        // Packed loads support an arbitrary float offset into a contiguous view.
+        // Accumulate in the same scalar order, including a partial last tile.
+        uint end = min(start + 256, N), j = start;
+        for (; j + 4 <= end; j += 4) {
+            float4 x = *(device const packed_float4*)(X + g * N + j);
+            if (VARIANCE) { float4 delta = x - MEAN[g]; x = delta * delta; }
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) total = accumulate(total, x[r]);
+        }
+        for (; j < end; ++j) {
             float x = X[g * N + j];
             if (VARIANCE) { float delta = x - MEAN[g]; x = delta * delta; }
             total = accumulate(total, x);
@@ -86,8 +95,20 @@ _SOURCES = {
         ["Y"],
         """
         const uint GROUPS = dims[0], N = dims[3];
-        uint i = thread_position_in_grid.x;
-        if (i >= GROUPS * N) return;
+        uint out = thread_position_in_grid.x;
+        uint i = out;
+        if constexpr (PADDED) {
+            // Zero outside the activation, independently of the affine bias.
+            uint x = out % (W + 2), row = out / (W + 2);
+            uint y = row % (H + 2), plane = row / (H + 2);
+            uint z = plane % (D + 2), group = plane / (D + 2);
+            if (group >= GROUPS) return;
+            if (x == 0 || x > W || y == 0 || y > H || z == 0 || z > D) {
+                Y[out] = 0.0f;
+                return;
+            }
+            i = ((group * D + z - 1) * H + y - 1) * W + x - 1;
+        } else if (i >= GROUPS * N) return;
         uint g = i / N;
         // Torch's vectorized affine rounds the multiplication before addition.
         float value = X[i] * SCALE[g] + BIAS[g];
@@ -95,7 +116,7 @@ _SOURCES = {
         if (ADD_RESIDUAL) value = value + RESIDUAL[i];
         if (ACTIVATION == 1) value = isnan(value) ? value : max(value, 0.0f);
         if (ACTIVATION == 2) value = value >= 0.0f ? value : 0.01f * value;
-        Y[i] = value;
+        Y[out] = value;
         """,
     ),
 }
@@ -137,13 +158,15 @@ class InstanceNorm:
         *,
         activation: Literal["none", "relu", "leaky_relu"] = "none",
         residual: array | None = None,
+        padded: bool = False,
     ) -> array:
         """Normalize each (sample, channel) over its spatial voxels, then scale and shift.
 
         ``values`` is float32 ``(B, C, D, H, W)``; ``weight`` and ``bias`` are ``(C,)``.
         An optional float32 residual of the same shape is added after the affine,
         before the activation (leaky ReLU uses slope 0.01). The two-pass moments
-        and each float32 rounding step are unchanged. Returns the input shape.
+        and each float32 rounding step are unchanged. When padded, write a
+        one-voxel zero border for the following valid 3D convolution.
         These shapes and dtypes are caller requirements, not independently
         validated before the Metal kernels are dispatched.
         """
@@ -165,6 +188,10 @@ class InstanceNorm:
                     [
                         ("ACTIVATION", ("none", "relu", "leaky_relu").index(activation)),
                         ("ADD_RESIDUAL", residual is not None),
+                        ("PADDED", padded),
+                        ("D", values.shape[2] if padded else 1),
+                        ("H", values.shape[3] if padded else 1),
+                        ("W", values.shape[4] if padded else 1),
                     ]
                 )
             return self.kernels[name](
@@ -187,5 +214,7 @@ class InstanceNorm:
         return run(
             "affine",
             [values, scale, offset, scale if residual is None else residual],
-            tuple(values.shape),
+            (batch, channels, *(n + 2 for n in values.shape[2:]))
+            if padded
+            else tuple(values.shape),
         )[0]

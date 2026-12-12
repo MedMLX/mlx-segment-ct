@@ -645,10 +645,10 @@ def _segment(
         _restoring(restorer, inputs.shape[2:], roi_size)
         if restorer is not None and not score_strips else None
     )
-    # MLX can finish queued work before allocating the next activation. Multi-block
-    # projections leave a second score block with the host stitcher.
+    # Strip restoration queues only one class block at a time. Reserve space
+    # for a second only on the other multi-block stitching paths.
     feature_bytes = FEATURES * prod(roi_size) * np.dtype(np.float32).itemsize
-    window_buffers = 6 if len(class_ids) > CLASS_BLOCK_SIZE else 4
+    window_buffers = 6 if len(class_ids) > CLASS_BLOCK_SIZE and not score_strips else 4
     slab_budget = slab_bytes if not score_strips and slab_bytes <= 4 * 1024**3 else 0
     caller_limit = mx.get_memory_limit()
     budget = mx.get_active_memory() + window_buffers * feature_bytes + slab_budget

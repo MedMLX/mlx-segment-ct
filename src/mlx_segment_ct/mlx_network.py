@@ -256,8 +256,14 @@ class FeatureModel:
                     cast_output_fp32=cast_output_fp32,
                 )
         x_fp32 = x if x.dtype == self.mx.float32 else x.astype(self.mx.float32)
-        y = self.conv(self.norm(x_fp32, f"{prefix}.norm1", activation="relu"), f"{prefix}.conv1")
-        y = self.conv(self.norm(y, f"{prefix}.norm2", activation="relu"), f"{prefix}.conv2")
+        # Let the affine write the halo once instead of checking bounds at
+        # every convolution tap. Keep the NAX convolution's own padding.
+        padded = not self._use_nax
+        padding = 0 if padded else 1
+        y = self.norm(x_fp32, f"{prefix}.norm1", activation="relu", padded=padded)
+        y = self.conv(y, f"{prefix}.conv1", padding=padding)
+        y = self.norm(y, f"{prefix}.norm2", activation="relu", padded=padded)
+        y = self.conv(y, f"{prefix}.conv2", padding=padding)
         out = x_fp32 + y
         return (
             out.astype(self.mx.float16)
@@ -326,9 +332,15 @@ class FeatureModel:
                     else out
                 )
         x_fp32 = x if x.dtype == self.mx.float32 else x.astype(self.mx.float32)
-        y = self.norm(self.conv(x_fp32, f"{prefix}.conv1.conv"), None, activation="leaky_relu")
+        padded = not self._use_nax
+        y = self.norm(
+            self.conv(x_fp32, f"{prefix}.conv1.conv"), None, activation="leaky_relu", padded=padded
+        )
         out = self.norm(
-            self.conv(y, f"{prefix}.conv2.conv"), None, activation="leaky_relu", residual=x_fp32
+            self.conv(y, f"{prefix}.conv2.conv", padding=0 if padded else 1),
+            None,
+            activation="leaky_relu",
+            residual=x_fp32,
         )
         return (
             out.astype(self.mx.float16)
@@ -343,12 +355,15 @@ class FeatureModel:
         *,
         activation: Literal["none", "relu", "leaky_relu"] = "none",
         residual: array | None = None,
+        padded: bool = False,
     ) -> array:
         """Normalize NCDHW values and fuse the caller's ordered affine epilogue."""
         channels = x.shape[1]
         weight = self.weights[f"{prefix}.weight"] if prefix else self._ones_weight(channels)
         bias = self.weights[f"{prefix}.bias"] if prefix else self._zero_bias(channels)
-        return self.instance_norm(x, weight, bias, activation=activation, residual=residual)
+        return self.instance_norm(
+            x, weight, bias, activation=activation, residual=residual, padded=padded
+        )
 
     def conv(
         self,
