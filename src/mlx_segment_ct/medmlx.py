@@ -62,6 +62,10 @@ MODEL = {
         "NVIDIA NV-Segment-CT/CTMR (VISTA-3D) CT and MRI segmentation: all supported classes, "
         "class prompts by name or ID, interactive points, or correction of previous logits."
     ),
+    "example_arguments": {
+        "image_path": "ct.nii.gz",
+        "output_dir": "segment_ct_out",
+    },
 }
 
 
@@ -75,6 +79,10 @@ CTMR_MODEL = {
     "summary": (
         "NVIDIA NV-Segment-CTMR CT/MRI segmentation; NVIDIA does not support point correction."
     ),
+    "example_arguments": {
+        "image_path": "mri.nii.gz",
+        "output_dir": "segment_ctmr_out",
+    },
 }
 
 MASK_FILENAME = "mask.nii.gz"
@@ -194,6 +202,8 @@ def run(
         modality: All-classes set, only without prompts. NV-Segment-CT accepts ``"CT_BODY"``;
             NV-Segment-CTMR also accepts ``"MRI_BODY"`` and ``"MRI_BRAIN"``. Default None
             selects ``"CT_BODY"`` for NV-Segment-CT or ``"MRI_BODY"`` for NV-Segment-CTMR.
+        precision: Use ``"float32"`` (default), ``"fast-fp32"`` or ``"fast-fp16"``.
+            The fast modes use neural accelerators when available.
         restoration: ``"scores"`` (default) interpolates scores before deciding labels;
             ``"bundle"`` restores labels with nearest interpolation.
     """
