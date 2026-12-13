@@ -393,10 +393,10 @@ def test_property_strip_restoration_matches_plane_ring(
     roi_y=st.integers(min_value=2, max_value=4),
     n_classes=st.integers(min_value=1, max_value=4),
 )
-def test_property_metal_strip_restoration_matches_plane_ring(
+def test_property_mlx_strip_restoration_matches_plane_ring(
     mx: MlxRuntime, x: int, y: int, z: int, roi_y: int, n_classes: int
 ) -> None:
-    """Metal _stream_scores_metal handles score_strips bit-identically to finalized planes."""
+    """MLX-predictor score_strips match finalized planes bit-identically via host _StripScores."""
     rng = np.random.default_rng(x * 37 + y * 13 + z)
     image = rng.standard_normal((1, 1, x, y, z), dtype=np.float32)
     class_ids = list(range(1, n_classes + 1))

@@ -377,13 +377,16 @@ def _classes(classes: object) -> tuple[object, object]:
     """Split ``classes`` into the bundle's name prompt and numeric label prompt.
 
     Names are a string (comma-separated allowed) or a list of strings; IDs are a list
-    of integers. A mixed list is refused, as the bundle takes one kind per request.
+    of integers. An empty list or a mixed list is refused, as the bundle takes one kind
+    per request.
     """
     if classes is None or isinstance(classes, str):
         return classes, None
     if isinstance(classes, Sequence):
         items = cast("Sequence[object]", classes)
-        if items and all(isinstance(item, str) for item in items):
+        if not items:
+            raise InvalidInputError("classes must name at least one label")
+        if all(isinstance(item, str) for item in items):
             return items, None
         # Booleans pass here and are refused by _parse_label_id with the ID error.
         if all(isinstance(item, Integral) for item in items):
@@ -587,7 +590,12 @@ def _segment(
         required_shapes,
     )
     from mlx_segment_ct.restoration import ScoreRestorer
-    from mlx_segment_ct.streaming import rolling_logits, stream_scores, window_starts
+    from mlx_segment_ct.streaming import (
+        rolling_logits,
+        stream_scores,
+        uses_metal_slab,
+        window_starts,
+    )
 
     tick = time.perf_counter()
     rules = plan.rules
@@ -629,7 +637,12 @@ def _segment(
     padded_h = max(inputs.shape[3], roi_size[1])
     padded_w = max(inputs.shape[4], roi_size[2])
     slab_bytes = len(class_ids) * roi_size[0] * padded_h * padded_w * 4
-    use_metal_slab = hasattr(mx, "fast") and slab_bytes <= 4 * 1024**3
+    use_metal_slab = uses_metal_slab(
+        mx,
+        slab_bytes,
+        reduce_labels=restorer is None,
+        has_finalized=restorer is not None,
+    )
     # Large all-class projections can retire transverse strips independently on
     # separable CPU grids when Metal slab streaming is unavailable.
     score_strips = (
@@ -649,7 +662,7 @@ def _segment(
     # for a second only on the other multi-block stitching paths.
     feature_bytes = FEATURES * prod(roi_size) * np.dtype(np.float32).itemsize
     window_buffers = 6 if len(class_ids) > CLASS_BLOCK_SIZE and not score_strips else 4
-    slab_budget = slab_bytes if not score_strips and slab_bytes <= 4 * 1024**3 else 0
+    slab_budget = slab_bytes if use_metal_slab else 0
     caller_limit = mx.get_memory_limit()
     budget = mx.get_active_memory() + window_buffers * feature_bytes + slab_budget
     tick = time.perf_counter()

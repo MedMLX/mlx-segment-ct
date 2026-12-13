@@ -214,6 +214,24 @@ class _StripScores:
             consume(plane, scores)
 
 
+def uses_metal_slab(
+    mx: object,
+    slab_bytes: int,
+    *,
+    reduce_labels: bool = True,
+    has_finalized: bool = False,
+    has_strips: bool = False,
+) -> bool:
+    """True when pure Metal ring reduction applies without copying float32 scores to CPU."""
+    return (
+        reduce_labels
+        and not has_finalized
+        and not has_strips
+        and hasattr(mx, "fast")
+        and slab_bytes <= _METAL_SLAB_MAX_BYTES
+    )
+
+
 def _stream_scores_metal(
     raw: HostArray,
     predictor: CoordinatePredictor[array],
@@ -225,13 +243,11 @@ def _stream_scores_metal(
     weights: HostArray | None,
     coverage: list[HostArray],
     transverse_coverage: HostArray,
-    labels: HostArray | None,
-    finalized: Callable[[int, HostArray, HostArray], None] | None,
+    labels: HostArray,
     metrics: Metrics | RollingMetricsBuilder | None,
     mx: MlxRuntime,
-    score_strips: Sequence[tuple[slice, Callable[[int, HostArray], None]]] = (),
 ) -> None:
-    """Blend and reduce/export axis-0 ring slabs directly on Metal."""
+    """Blend and reduce axis-0 ring slabs directly on Metal."""
     from medmlx_core.sliding_window import INVALID_LABEL, reduce_label_slab
 
     depth, channels = roi[0], len(class_ids)
@@ -249,7 +265,7 @@ def _stream_scores_metal(
                 if counts_mx is not None
                 else transverse_coverage.nbytes + sum(axis.nbytes for axis in coverage)
             ),
-            label_buffer_bytes=0 if labels is None else labels.nbytes,
+            label_buffer_bytes=labels.nbytes,
             accumulator_dtype="float32",
         )
     device_raw = mx.array(raw)
@@ -271,35 +287,12 @@ def _stream_scores_metal(
     queued: deque[Future[None]] = deque()
 
     def drain() -> None:
-        """Finish queued host copy/callback work before reusing storage."""
+        """Finish queued host copy work before reusing storage."""
         while queued:
             queued.popleft().result()
 
     def copy_labels(lo: int, hi: int, slab: array) -> None:
-        assert labels is not None
         labels[lo:hi] = np.asarray(slab)
-
-    def finalize_chunk(
-        lo: int,
-        hi: int,
-        norm_slab: array,
-        count_slab: array,
-        lbl_slab: array | None,
-    ) -> None:
-        norm_host = np.asarray(norm_slab, dtype=np.float32)
-        count_host = np.asarray(count_slab, dtype=np.float32)
-        if lbl_slab is not None:
-            assert labels is not None
-            labels[lo:hi] = np.asarray(lbl_slab)
-        assert finalized is not None
-        for offset, plane in enumerate(range(lo, hi)):
-            finalized(plane, norm_host[offset], count_host[offset])
-
-    def emit_strips(lo: int, norm_slab: array) -> None:
-        norm_host = np.asarray(norm_slab, dtype=np.float32)
-        for region, consume in score_strips:
-            for offset, plane in enumerate(range(lo, lo + norm_host.shape[0])):
-                consume(plane, norm_host[offset, :, region, :])
 
     with ThreadPoolExecutor(max_workers=1) as host:
         try:
@@ -361,68 +354,20 @@ def _stream_scores_metal(
                     else:
                         count_slab = counts_mx[slot_slice]
                     scores_slice = scores_mx[slot_slice]
-                    if labels is not None and finalized is None:
-                        lbl_slab = reduce_label_slab(
-                            scores_slice,
-                            count_slab,
-                            class_ids_mx,
-                            positive_only=True,
-                            channel_axis=1,
-                        )
-                        any_invalid_mx = mx.logical_or(
-                            any_invalid_mx, mx.any(lbl_slab == INVALID_LABEL)
-                        )
-                        mx.eval(lbl_slab, any_invalid_mx)
-                        drain()
-                        queued.append(host.submit(copy_labels, lo, hi, lbl_slab))
-                        del lbl_slab
-                    elif finalized is not None:
-                        norm_slab = scores_slice / count_slab[:, None, :, :]
-                        if labels is not None:
-                            lbl_slab = reduce_label_slab(
-                                scores_slice,
-                                count_slab,
-                                class_ids_mx,
-                                positive_only=True,
-                                channel_axis=1,
-                            )
-                            any_invalid_mx = mx.logical_or(
-                                any_invalid_mx, mx.any(lbl_slab == INVALID_LABEL)
-                            )
-                            mx.eval(norm_slab, count_slab, lbl_slab, any_invalid_mx)
-                        else:
-                            slab_bad = mx.logical_not(mx.all(mx.isfinite(norm_slab)))
-                            if counts_mx is not None:
-                                slab_bad = mx.logical_or(
-                                    slab_bad, mx.logical_not(mx.all(count_slab > 0))
-                                )
-                            any_invalid_mx = mx.logical_or(any_invalid_mx, slab_bad)
-                            mx.eval(norm_slab, count_slab, any_invalid_mx)
-                            lbl_slab = None
-                        drain()
-                        queued.append(
-                            host.submit(finalize_chunk, lo, hi, norm_slab, count_slab, lbl_slab)
-                        )
-                        del norm_slab, lbl_slab
-                    elif score_strips:
-                        norm_slab = scores_slice / count_slab[:, None, :, :]
-                        slab_bad = mx.logical_not(mx.all(mx.isfinite(norm_slab)))
-                        any_invalid_mx = mx.logical_or(any_invalid_mx, slab_bad)
-                        mx.eval(norm_slab, any_invalid_mx)
-                        drain()
-                        queued.append(host.submit(emit_strips, lo, norm_slab))
-                        del norm_slab, slab_bad
-                    else:
-                        norm_slab = scores_slice / count_slab[:, None, :, :]
-                        slab_bad = mx.logical_not(mx.all(mx.isfinite(norm_slab)))
-                        if counts_mx is not None:
-                            slab_bad = mx.logical_or(
-                                slab_bad, mx.logical_not(mx.all(count_slab > 0))
-                            )
-                        any_invalid_mx = mx.logical_or(any_invalid_mx, slab_bad)
-                        mx.eval(any_invalid_mx)
-                        del norm_slab, slab_bad
-                    del count_slab, scores_slice
+                    lbl_slab = reduce_label_slab(
+                        scores_slice,
+                        count_slab,
+                        class_ids_mx,
+                        positive_only=True,
+                        channel_axis=1,
+                    )
+                    any_invalid_mx = mx.logical_or(
+                        any_invalid_mx, mx.any(lbl_slab == INVALID_LABEL)
+                    )
+                    mx.eval(lbl_slab, any_invalid_mx)
+                    drain()
+                    queued.append(host.submit(copy_labels, lo, hi, lbl_slab))
+                    del lbl_slab, count_slab, scores_slice
                     clear_len = min(hi - lo, padded[0] - depth - lo)
                     if clear_len > 0:
                         slot_start = cast("int", slot_slice.start)
@@ -558,10 +503,15 @@ def stream_scores[ArrayT: ArrayValue](
         (int(origin), list(patches)) for origin, patches in groupby(windows, lambda s: s[0].start)
     ]
     labels = np.empty(padded, dtype=label_dtype(class_ids)) if reduce_labels else None
-    if (
-        hasattr(mx, "fast")
-        and depth * channels * padded[1] * padded[2] * 4 <= _METAL_SLAB_MAX_BYTES
+    slab_bytes = depth * channels * padded[1] * padded[2] * 4
+    if uses_metal_slab(
+        mx,
+        slab_bytes,
+        reduce_labels=reduce_labels,
+        has_finalized=finalized is not None,
+        has_strips=bool(score_strips),
     ):
+        assert labels is not None
         _stream_scores_metal(
             raw,
             cast("CoordinatePredictor[array]", predictor),
@@ -574,13 +524,9 @@ def stream_scores[ArrayT: ArrayValue](
             coverage,
             transverse_coverage,
             labels,
-            finalized,
             metrics,
             cast("MlxRuntime", mx),
-            score_strips=score_strips,
         )
-        if labels is None:
-            return None
         crop = tuple(
             slice(before, before + size) for (before, _), size in zip(pairs, original, strict=True)
         )

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import gzip
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, cast
 
@@ -167,6 +167,18 @@ def test_prompt_resolution_matches_upstream() -> None:
         if len(request) == 1 and isinstance(request[0], int):
             codes = effective_point_labels(request[0], [0, 1, -1, 2, 3])
             assert codes == data[f"codes_{i}"][0].tolist()
+
+
+@pytest.mark.parametrize("classes", [[], ()])
+def test_empty_classes_are_refused(classes: list[str] | tuple[str, ...], tmp_path: Path) -> None:
+    """An empty class list is an error, not the all-classes request."""
+    with pytest.raises(InvalidInputError, match="at least one label"):
+        medmlx.run(
+            model="mlx-segment-ct",
+            image_path=tmp_path / "ct.nii.gz",
+            output_dir=tmp_path / "out",
+            classes=classes,
+        )
 
 
 def test_ctmr_vocabulary_requests_and_modalities_match_pinned_bundle() -> None:
@@ -516,6 +528,82 @@ def test_segment_full_networks_end_to_end_on_metal(
     )
     assert fast["details"]["precision"] == "fast-fp16"
     validate_outputs(fast)
+
+
+def test_segment_restoration_selects_strips_or_metal_slab(
+    tmp_path: Path,
+    weights_dir: Path,
+    mx: MlxRuntime,
+    stand_ins: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Score restoration streams host strips without a Metal slab budget; bundle uses Metal."""
+    from mlx_segment_ct import streaming as streaming_mod
+    from mlx_segment_ct._types import ArrayBoundary
+    from mlx_segment_ct.mlx_network import FEATURES
+
+    monkeypatch.setattr("medmlx_core.runtime.import_mlx", lambda: mx)
+    monkeypatch.setattr(medmlx, "ROI_SIZE", (8, 8, 8))
+    source = save_volume(
+        tmp_path / "ct.nii.gz", ct_volume((24, 24, 16)), np.diag([1.5, 1.5, 1.5, 1.0])
+    )
+    seen: list[tuple[str, int, int, int]] = []
+    orig_stream = streaming_mod.stream_scores
+
+    def spy_stream(
+        inputs: ArrayValue,
+        predictor: CoordinatePredictor[array],
+        class_ids: Sequence[int],
+        roi_size: Sequence[int],
+        *,
+        overlap: float = 0.25,
+        weight: ArrayValue | None = None,
+        finalized: Callable[[int, HostArray, HostArray], None] | None = None,
+        metrics: Metrics | RollingMetricsBuilder | None = None,
+        mx: ArrayBoundary[array] | None = None,
+        reduce_labels: bool = False,
+        score_strips: Sequence[tuple[slice, Callable[[int, HostArray], None]]] = (),
+    ) -> HostArray | None:
+        from medmlx_core.runtime import import_mlx
+
+        mlx_rt = import_mlx()
+        seen.append(
+            (
+                "bundle" if reduce_labels else "scores",
+                len(score_strips),
+                mlx_rt.get_memory_limit(),
+                mlx_rt.get_active_memory(),
+            )
+        )
+        return orig_stream(
+            inputs,
+            predictor,
+            class_ids,
+            roi_size,
+            overlap=overlap,
+            weight=weight,
+            finalized=finalized,
+            metrics=metrics,
+            mx=mx,
+            reduce_labels=reduce_labels,
+            score_strips=score_strips,
+        )
+
+    monkeypatch.setattr(streaming_mod, "stream_scores", spy_stream)
+    for idx, restoration in enumerate(("scores", "bundle")):
+        medmlx.run(
+            model="mlx-segment-ct",
+            image_path=source,
+            weights_path=weights_dir,
+            output_dir=tmp_path / f"out_{idx}",
+            restoration=restoration,
+        )
+    assert len(seen) == 2
+    assert seen[0][0] == "scores" and seen[0][1] > 0
+    assert seen[1][0] == "bundle" and seen[1][1] == 0
+    feature_bytes = FEATURES * 8 * 8 * 8 * 4
+    assert seen[0][2] - seen[0][3] <= 6 * feature_bytes
+    assert seen[1][2] - seen[1][3] >= 6 * feature_bytes + 117 * 8 * 24 * 16 * 4 - (1 << 20)
 
 
 def test_streamed_score_labels_preserve_coverage_ties_and_small_positive_scores() -> None:

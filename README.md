@@ -2,21 +2,21 @@
 
 # MLX-Segment-CT
 
-Segment CT anatomy automatically or with anatomy names and clicks, using NVIDIA VISTA-3D in native MLX.
+Segment CT scans with NVIDIA VISTA-3D, automatically or with labels and clicks.
 
-[![PyPI](https://img.shields.io/pypi/v/mlx-segment-ct?color=555555)](https://pypi.org/project/mlx-segment-ct/)
-[![Python](https://img.shields.io/pypi/pyversions/mlx-segment-ct?color=555555)](https://pypi.org/project/mlx-segment-ct/)
+[![PyPI](https://img.shields.io/pypi/v/mlx-segment-ct)](https://pypi.org/project/mlx-segment-ct/)
+[![Python](https://img.shields.io/pypi/pyversions/mlx-segment-ct)](https://pypi.org/project/mlx-segment-ct/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/mlx-segment-ct.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-555555)](https://github.com/MedMLX/mlx-segment-ct/blob/v0.4.3/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/mlx-segment-ct/blob/v0.4.3/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
-[![Hugging Face](https://img.shields.io/badge/Hugging_Face-weights-555555)](https://huggingface.co/MedMLX/vista3d-ct-mlx)
-[![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
+[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/vista3d-ct-mlx)
+[![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
 
-[Model guide](https://medmlx.org/models/mlx-segment-ct/) · [CT weights](https://huggingface.co/MedMLX/vista3d-ct-mlx) · [CTMR weights](https://huggingface.co/MedMLX/vista3d-ctmr-mlx) · [Original model](https://github.com/NVIDIA-Medtech/NV-Segment-CTMR)
-
-<img src="https://raw.githubusercontent.com/MedMLX/mlx-segment-ct/main/docs/showcase.webp" alt="VISTA-3D CT segmentation with rotating 3D anatomy and axial slices" width="100%">
+<a href="https://medmlx.org/models/mlx-segment-ct/"><img src="https://raw.githubusercontent.com/MedMLX/mlx-segment-ct/main/docs/showcase.webp" alt="VISTA-3D CT segmentation with rotating 3D anatomy and axial slices" width="100%"></a>
 
 <sub>AMOS22 abdominal CT with VISTA-3D labels. Showcase image shared under CC BY-SA 4.0.</sub>
+
+[Model guide](https://medmlx.org/models/mlx-segment-ct/) · [CT weights](https://huggingface.co/MedMLX/vista3d-ct-mlx) · [CTMR weights](https://huggingface.co/MedMLX/vista3d-ctmr-mlx) · [Original model](https://github.com/NVIDIA-Medtech/NV-Segment-CTMR)
 
 </div>
 
@@ -83,10 +83,9 @@ A local weights folder holds `automatic.safetensors` and `correction.safetensors
 | `interactive` | Require point mode; clicks select it anyway |
 | `modality` | CTMR all-classes set without prompts: `"MRI_BODY"` (default), `"CT_BODY"` or `"MRI_BRAIN"` |
 | `restoration` | `"scores"` (default) or `"bundle"` (see below) |
+| `precision` | `"float32"` (default), `"fast-fp32"` or `"fast-fp16"` |
 | `overwrite` | `False` by default; an existing mask is replaced only when `True` |
 
-- **Input:** voxels must be finite. Spatial units must be millimeters or unknown
-  (assumed millimeters); files marked in meters or microns are rejected.
 - **Mask:** float32 global labels with the source shape and affine, in a new NIfTI
   header. Voxels no window covered are 255.
 - **Return value:** `{"outputs": {"mask": path}, "artifacts": {"mask": ...}, "details": {...}}`.
@@ -105,7 +104,7 @@ reject these coarse prompts.
 | :--- | :--- | :--- |
 | Input | CT | CT or MRI |
 | Intensity scaling | HU window | 1st–99th percentile |
-| Automatic labels | IDs up to 132 | IDs 0–345, except the deprecated 133 and 137–145 |
+| Automatic labels | IDs 1–132, except 16, 18 and 129–131 | IDs 1–345, except 16, 129–131, 133, 137–145 and 162 |
 | Point-only labels | IDs 133–254 | IDs 346–511 (zero-shot) |
 
 Without prompts, NV-Segment-CTMR segments the all-classes set that `modality` picks:
@@ -160,6 +159,11 @@ objects' labels are not protected.
 | `"bundle"` | On the bundle's 1.5 mm grid, then restored by nearest neighbor as the bundle does; boundaries step on finer CTs |
 
 Both agree on a 1.5 mm source.
+
+### Limits
+
+- **Input:** voxels must be finite. Spatial units must be millimeters or unknown
+  (assumed millimeters); files marked in meters or microns are rejected.
 
 ### Python API
 
