@@ -55,11 +55,12 @@ MODEL = {
     "id": "mlx-segment-ct",
     "label": "NV-Segment-CT",
     "task": "segmentation",
+    "input_requirements": [{"images": {"image_path": {"modality": "CT", "units": "HU"}}}],
     "run": "mlx_segment_ct.medmlx:run",
     # Measured MLX peak for all classes of a 768x768x101 abdominal CT; larger inputs need more.
     "peak_memory_gb": 6.0,
     "summary": (
-        "NVIDIA NV-Segment-CT/CTMR (VISTA-3D) CT and MRI segmentation: all supported classes, "
+        "NVIDIA NV-Segment-CT (VISTA-3D) CT segmentation: all supported classes, "
         "class prompts by name or ID, interactive points, or correction of previous logits."
     ),
     "example_arguments": {
@@ -73,11 +74,16 @@ CTMR_MODEL = {
     "id": "mlx-segment-ctmr",
     "label": "NV-Segment-CTMR",
     "task": "segmentation",
+    "input_requirements": [
+        {"images": {"image_path": {"modality": "CT"}}},
+        {"images": {"image_path": {"modality": "MRI"}}},
+    ],
     "run": "mlx_segment_ct.medmlx:run",
     # Measured MLX peak for all classes of a 576x468x72 abdominal MRI; larger inputs need more.
     "peak_memory_gb": 11.0,
     "summary": (
-        "NVIDIA NV-Segment-CTMR CT/MRI segmentation; NVIDIA does not support point correction."
+        "NVIDIA NV-Segment-CTMR CT/MRI segmentation. Without prompts, set modality to "
+        "CT_BODY, MRI_BODY (default) or MRI_BRAIN. NVIDIA does not support point correction."
     ),
     "example_arguments": {
         "image_path": "mri.nii.gz",
