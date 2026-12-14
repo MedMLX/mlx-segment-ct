@@ -25,7 +25,7 @@ from medmlx_core.typing import MlxRuntime
 from oracle_types import OracleNiftiImage, OracleNiftiRuntime
 from reference_support import HostArrays, empty_weights, native
 
-from mlx_segment_ct import AutomaticUpsample, bundle_transforms, correction_inferer, medmlx
+from mlx_segment_ct import AutomaticUpsample, medmlx
 from mlx_segment_ct._types import (
     ArrayBoundary,
     ArrayValue,
@@ -35,22 +35,14 @@ from mlx_segment_ct._types import (
     RollingMetricsBuilder,
 )
 from mlx_segment_ct.bundle_transforms import monai_percentile
+from mlx_segment_ct.correction_inferer import point_based_window_inferer
 from mlx_segment_ct.instance_norm import InstanceNorm
 from mlx_segment_ct.mlx_point_window import connected_components_combine
 from mlx_segment_ct.projections import Projections
 from mlx_segment_ct.streaming import ring_slices, stream_scores, window_starts
 
 _FLT_MAX = float(np.finfo(np.float32).max)
-_FLOAT32_OVERFLOW = Fraction((1 << 128) - (1 << 103))
 _CACHE_LIMIT_BYTES = 1 << 30
-_fma_fn = cast(
-    "Callable[[np.float32, np.float32, np.float32], np.float32]",
-    vars(bundle_transforms)["_fused_multiply_add"],
-)
-_window_idx_fn = cast(
-    "Callable[[float, int, int, bool, int], tuple[list[float], list[float]]]",
-    vars(correction_inferer)["_get_window_idx"],
-)
 
 
 class _TrackedArray(np.ndarray[tuple[int, ...], np.dtype[np.float32]]):
@@ -126,7 +118,7 @@ def test_property_upsample_shape_and_skip_parity(
     add_skip: bool,
     seed: int,
 ) -> None:
-    """AutomaticUpsample matches ConvTranspose3d with optional skip across shapes (d56697e)."""
+    """AutomaticUpsample matches ConvTranspose3d with optional skip across shapes."""
     rng = np.random.default_rng(seed)
     x = rng.standard_normal((1, ci, d, h, w), dtype=np.float32)
     weight = rng.standard_normal((ci, co, 3, 3, 3), dtype=np.float32) * np.float32(0.05)
@@ -139,33 +131,6 @@ def test_property_upsample_shape_and_skip_parity(
     np.testing.assert_allclose(
         cast("HostArray", np.asarray(actual)), expected, rtol=1e-4, atol=1e-5
     )
-
-
-@settings(max_examples=50, deadline=None)
-@given(
-    batch=st.integers(min_value=1, max_value=4),
-    oc=st.integers(min_value=2, max_value=512),
-    d=st.integers(min_value=64, max_value=256),
-    h=st.integers(min_value=64, max_value=256),
-    w=st.integers(min_value=64, max_value=256),
-)
-def test_property_upsample_large_index_no_wrap(
-    batch: int, oc: int, d: int, h: int, w: int
-) -> None:
-    """64-bit paired-channel indexing never wraps past 2^32 output elements (d56697e)."""
-    output_spatial = 8 * d * h * w
-    total = batch * oc * output_spatial
-    # Sample boundary indices on the last batch and last paired channel (oc - 2, oc - 1).
-    b = batch - 1
-    c = oc - 2
-    dest = output_spatial - 1
-    index = b * oc * output_spatial + c * output_spatial + dest
-    next_index = index + output_spatial
-    assert 0 <= index < next_index < total
-    assert next_index - index == output_spatial
-    if total >= 2**32:
-        # Verify 32-bit truncation would have wrapped while 64-bit indexing stays exact.
-        assert (next_index & 0xFFFFFFFF) != next_index
 
 
 @settings(max_examples=20, deadline=None)
@@ -288,7 +253,7 @@ def test_property_memory_and_cache_limits_restored(
 def test_property_streaming_releases_patch_references(
     x: int, y: int, z: int, roi_d: int, n_classes: int
 ) -> None:
-    """stream_scores drops patch prediction references once accumulation completes (cde0d91)."""
+    """stream_scores drops patch prediction references once accumulation completes."""
     rng = np.random.default_rng(x * 100 + y * 10 + z)
     image = rng.standard_normal((1, 1, x, y, z), dtype=np.float32)
     refs: list[weakref.ref[_TrackedArray]] = []
@@ -317,34 +282,17 @@ def test_property_streaming_releases_patch_references(
     assert all(ref() is None for ref in refs)
 
 
-@settings(max_examples=25, deadline=None)
-@given(
-    x=st.integers(min_value=5, max_value=12),
-    y=st.integers(min_value=5, max_value=12),
-    z=st.integers(min_value=5, max_value=12),
-    roi_y=st.integers(min_value=2, max_value=4),
-    overlap=st.sampled_from([0.0, 0.25, 0.5]),
-    n_classes=st.integers(min_value=1, max_value=4),
-)
-def test_property_strip_restoration_matches_plane_ring(
-    x: int, y: int, z: int, roi_y: int, overlap: float, n_classes: int
+def _assert_strip_restoration_matches_plane_ring[ArrayT: ArrayValue](
+    image: HostArray,
+    predict: Callable[[ArrayT, PatchCoordinates], Iterator[ArrayT]],
+    class_ids: list[int],
+    roi_y: int,
+    overlap: float,
+    runtime: ArrayBoundary[ArrayT],
 ) -> None:
-    """Strip consumers receive bit-identical scores to full plane-ring finalization (6c698a3)."""
-    rng = np.random.default_rng(x * 31 + y * 17 + z)
-    image = rng.standard_normal((1, 1, x, y, z), dtype=np.float32)
-    class_ids = list(range(1, n_classes + 1))
+    """Assert strip consumers match full plane-ring finalization bit-identically."""
+    y = image.shape[3]
     roi = (roi_y, roi_y, roi_y)
-
-    def predict(patch: HostArray, _coords: PatchCoordinates) -> Iterator[HostArray]:
-        out = np.concatenate(
-            [patch * np.float32(c + 1) + np.float32(0.1 * c) for c in range(n_classes)],
-            axis=1,
-        )
-        mid = max(1, n_classes // 2)
-        yield out[:, :mid]
-        if mid < n_classes:
-            yield out[:, mid:]
-
     ring_planes: dict[int, HostArray] = {}
     stream_scores(
         image,
@@ -353,72 +301,10 @@ def test_property_strip_restoration_matches_plane_ring(
         roi,
         overlap=overlap,
         finalized=lambda plane, scores, _count: ring_planes.__setitem__(plane, scores.copy()),
-        mx=HostArrays,
+        mx=runtime,
     )
 
     starts = window_starts(y, roi_y, overlap)
-    edges = sorted({0, y, *(max(0, min(y, b)) for s in starts for b in (s - 1, s + roi_y))})
-    strip_targets: list[tuple[slice, dict[int, HostArray]]] = []
-    for a, b in pairwise(edges):
-        if a < b:
-            strip_targets.append((slice(a, min(b + 1, y)), {}))
-
-    def make_consumer(store: dict[int, HostArray]) -> Callable[[int, HostArray], None]:
-        def consume(plane: int, scores: HostArray) -> None:
-            store[plane] = scores.copy()
-
-        return consume
-
-    stream_scores(
-        image,
-        predict,
-        class_ids,
-        roi,
-        overlap=overlap,
-        score_strips=[(region, make_consumer(store)) for region, store in strip_targets],
-        mx=HostArrays,
-    )
-
-    for region, store in strip_targets:
-        assert set(store) == set(ring_planes)
-        for plane, expected in ring_planes.items():
-            np.testing.assert_array_equal(store[plane], expected[:, region])
-
-
-@settings(max_examples=10, deadline=None)
-@given(
-    x=st.integers(min_value=5, max_value=10),
-    y=st.integers(min_value=5, max_value=10),
-    z=st.integers(min_value=5, max_value=10),
-    roi_y=st.integers(min_value=2, max_value=4),
-    n_classes=st.integers(min_value=1, max_value=4),
-)
-def test_property_mlx_strip_restoration_matches_plane_ring(
-    mx: MlxRuntime, x: int, y: int, z: int, roi_y: int, n_classes: int
-) -> None:
-    """MLX-predictor score_strips match finalized planes bit-identically via host _StripScores."""
-    rng = np.random.default_rng(x * 37 + y * 13 + z)
-    image = rng.standard_normal((1, 1, x, y, z), dtype=np.float32)
-    class_ids = list(range(1, n_classes + 1))
-    roi = (roi_y, roi_y, roi_y)
-
-    def predict(patch: array, _coords: PatchCoordinates) -> Iterator[array]:
-        for c in range(n_classes):
-            yield patch * float(c + 1) + 0.1 * c
-
-    mx_boundary = cast("ArrayBoundary[array]", mx)
-    ring_planes: dict[int, HostArray] = {}
-    stream_scores(
-        image,
-        predict,
-        class_ids,
-        roi,
-        overlap=0.25,
-        finalized=lambda plane, scores, _count: ring_planes.__setitem__(plane, scores.copy()),
-        mx=mx_boundary,
-    )
-
-    starts = window_starts(y, roi_y, 0.25)
     edges = sorted({0, y, *(max(0, min(y, b)) for s in starts for b in (s - 1, s + roi_y))})
     strip_targets: list[tuple[slice, dict[int, HostArray]]] = [
         (slice(a, min(b + 1, y)), {}) for a, b in pairwise(edges) if a < b
@@ -435,14 +321,74 @@ def test_property_mlx_strip_restoration_matches_plane_ring(
         predict,
         class_ids,
         roi,
-        overlap=0.25,
+        overlap=overlap,
         score_strips=[(region, make_consumer(store)) for region, store in strip_targets],
-        mx=mx_boundary,
+        mx=runtime,
     )
     for region, store in strip_targets:
         assert set(store) == set(ring_planes)
         for plane, expected in ring_planes.items():
             np.testing.assert_array_equal(store[plane], expected[:, region])
+
+
+@settings(max_examples=25, deadline=None)
+@given(
+    x=st.integers(min_value=5, max_value=12),
+    y=st.integers(min_value=5, max_value=12),
+    z=st.integers(min_value=5, max_value=12),
+    roi_y=st.integers(min_value=2, max_value=4),
+    overlap=st.sampled_from([0.0, 0.25, 0.5]),
+    n_classes=st.integers(min_value=1, max_value=4),
+)
+def test_property_strip_restoration_matches_plane_ring(
+    x: int, y: int, z: int, roi_y: int, overlap: float, n_classes: int
+) -> None:
+    """Strip consumers receive bit-identical scores to full plane-ring finalization."""
+    rng = np.random.default_rng(x * 31 + y * 17 + z)
+    image = rng.standard_normal((1, 1, x, y, z), dtype=np.float32)
+
+    def predict(patch: HostArray, _coords: PatchCoordinates) -> Iterator[HostArray]:
+        out = np.concatenate(
+            [patch * np.float32(c + 1) + np.float32(0.1 * c) for c in range(n_classes)],
+            axis=1,
+        )
+        mid = max(1, n_classes // 2)
+        yield out[:, :mid]
+        if mid < n_classes:
+            yield out[:, mid:]
+
+    _assert_strip_restoration_matches_plane_ring(
+        image, predict, list(range(1, n_classes + 1)), roi_y, overlap, HostArrays
+    )
+
+
+@settings(max_examples=10, deadline=None)
+@given(
+    x=st.integers(min_value=5, max_value=10),
+    y=st.integers(min_value=5, max_value=10),
+    z=st.integers(min_value=5, max_value=10),
+    roi_y=st.integers(min_value=2, max_value=4),
+    n_classes=st.integers(min_value=1, max_value=4),
+)
+def test_property_mlx_strip_restoration_matches_plane_ring(
+    mx: MlxRuntime, x: int, y: int, z: int, roi_y: int, n_classes: int
+) -> None:
+    """MLX-predictor score_strips match finalized planes bit-identically."""
+    rng = np.random.default_rng(x * 37 + y * 13 + z)
+    image = rng.standard_normal((1, 1, x, y, z), dtype=np.float32)
+
+    def predict(patch: array, _coords: PatchCoordinates) -> Iterator[array]:
+        for c in range(n_classes):
+            yield patch * float(c + 1) + 0.1 * c
+
+    _assert_strip_restoration_matches_plane_ring(
+        image,
+        predict,
+        list(range(1, n_classes + 1)),
+        roi_y,
+        0.25,
+        cast("ArrayBoundary[array]", mx),
+    )
 
 
 @settings(max_examples=40, deadline=None)
@@ -481,14 +427,32 @@ def test_property_connected_components_clamps_boundary_coords(
     p=st.floats(min_value=-10.0, max_value=400.0, allow_nan=False, allow_infinity=False),
     center_only=st.booleans(),
 )
-def test_property_get_window_idx_stays_in_bounds(
+def test_property_point_window_inferer_stays_in_bounds(
     roi: int, extra: int, margin: int, p: float, center_only: bool
 ) -> None:
-    """_get_window_idx always emits in-bounds intervals inside [0, size]."""
+    """point_based_window_inferer always emits in-bounds ROI windows inside [0, size]."""
     size = roi + extra
-    lefts, rights = _window_idx_fn(p, roi, size, center_only, margin)
-    assert len(lefts) == len(rights)
-    for left, right in zip(lefts, rights, strict=True):
+    seen: list[tuple[int, int]] = []
+
+    def predictor(patch: HostArray, **kwargs: object) -> HostArray:
+        coords = cast("list[tuple[slice, ...]]", kwargs["patch_coords"])
+        axis_slice = coords[0][2]
+        assert isinstance(axis_slice.start, int) and isinstance(axis_slice.stop, int)
+        seen.append((axis_slice.start, axis_slice.stop))
+        return np.zeros_like(patch)
+
+    point_based_window_inferer(
+        np.zeros((1, 1, size, 2, 2), dtype=np.float32),
+        (roi, 2, 2),
+        predictor,
+        np.array([[[p, 0.0, 0.0]]], dtype=np.float32),
+        np.array([[1]], dtype=np.int64),
+        center_only=center_only,
+        margin=margin,
+        mx=HostArrays,
+    )
+    assert seen
+    for left, right in seen:
         assert left >= 0
         assert right <= size
         assert right - left == roi
@@ -527,12 +491,10 @@ def test_property_projections_small_rows_no_underflow(
     np.testing.assert_allclose(out_np, expected, rtol=1e-5, atol=1e-5)
 
 
-@settings(max_examples=20, deadline=None)
-@given(q=st.integers(min_value=0, max_value=100))
-def test_property_monai_percentile_rejects_empty(q: int) -> None:
+def test_monai_percentile_rejects_empty() -> None:
     """monai_percentile rejects empty arrays instead of raising IndexError."""
     with pytest.raises(ValueError, match="non-empty"):
-        monai_percentile(np.empty((0,), dtype=np.float32), q)
+        monai_percentile(np.empty((0,), dtype=np.float32), 50)
 
 
 @settings(max_examples=80, deadline=None)
@@ -543,35 +505,43 @@ def test_property_monai_percentile_rejects_empty(q: int) -> None:
     ),
     b=st.one_of(
         st.floats(min_value=-_FLT_MAX, max_value=_FLT_MAX, width=32, allow_nan=False),
-        st.sampled_from([-_FLT_MAX, -2.0, 0.0, 1.0, 2.0, _FLT_MAX]),
+        st.sampled_from([-_FLT_MAX, -1e38, -1.0, 0.0, 1.0, 1e38, _FLT_MAX]),
     ),
-    c=st.one_of(
-        st.floats(min_value=-_FLT_MAX, max_value=_FLT_MAX, width=32, allow_nan=False),
-        st.sampled_from([-_FLT_MAX, 0.0, _FLT_MAX]),
-    ),
+    q=st.integers(min_value=0, max_value=100),
 )
-def test_property_fused_multiply_add_handles_overflow_and_matches_ieee754(
-    a: float, b: float, c: float
+def test_property_monai_percentile_handles_extremes_and_matches_ieee754_fma(
+    a: float, b: float, q: int
 ) -> None:
-    """_fused_multiply_add never raises OverflowError and matches IEEE-754 float32 FMA."""
-    fa, fb, fc = np.float32(a), np.float32(b), np.float32(c)
-    result = _fma_fn(fa, fb, fc)
+    """monai_percentile never overflows on extreme float32 pairs and rounds FMA within 0.5 ulp."""
+    lo, hi = (np.float32(a), np.float32(b)) if a <= b else (np.float32(b), np.float32(a))
+    with np.errstate(over="ignore"):
+        result = monai_percentile(np.array([lo, hi], dtype=np.float32), q)
+        delta = np.float32(hi - lo)
     assert result.dtype == np.float32
-    exact = Fraction(float(fa)) * Fraction(float(fb)) + Fraction(float(fc))
-    if exact >= _FLOAT32_OVERFLOW:
-        assert result == np.float32(np.inf)
-    elif exact <= -_FLOAT32_OVERFLOW:
-        assert result == np.float32(-np.inf)
+    if not np.isfinite(delta):
+        return
+    assert np.isfinite(result)
+    weight = np.float32(q / 100.0)
+    if q == 0:
+        assert result == lo
+        return
+    if q == 100:
+        assert result == hi
+        return
+    if abs(weight) < 0.5:
+        exact = Fraction(float(weight)) * Fraction(float(delta)) + Fraction(float(lo))
     else:
-        assert np.isfinite(result)
-        # Error from exact value must be at most 0.5 ulp of result (or 2^103 at FLT_MAX).
-        with np.errstate(over="ignore"):
-            next_val = np.nextafter(result, np.float32(np.inf))
-        if np.isfinite(next_val):
-            half_ulp = abs(Fraction(float(next_val)) - Fraction(float(result))) / 2
-        else:
-            half_ulp = Fraction(1 << 103)
-        assert abs(Fraction(float(result)) - exact) <= half_ulp
+        exact = (
+            Fraction(float(np.float32(weight - np.float32(1)))) * Fraction(float(delta))
+            + Fraction(float(hi))
+        )
+    with np.errstate(over="ignore"):
+        next_val = np.nextafter(result, np.float32(np.inf))
+    if np.isfinite(next_val):
+        half_ulp = abs(Fraction(float(next_val)) - Fraction(float(result))) / 2
+    else:
+        half_ulp = Fraction(1 << 103)
+    assert abs(Fraction(float(result)) - exact) <= half_ulp
 
 
 @settings(max_examples=50, deadline=None)

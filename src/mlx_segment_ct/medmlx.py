@@ -313,7 +313,7 @@ def _infer_and_publish(
         mlx_default_device_name,
     )
 
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     # MLX memory limits and the peak counter are shared by requests in this process.
     with _INFERENCE_LOCK:
         mx.synchronize()
@@ -475,18 +475,10 @@ def _interactive(
     automatic = None
     joint = None
     try:
-        point = (
-            PointModel(weights, mx=mx)
-            if precision == "float32"
-            else PointModel(weights, mx=mx, precision=precision)
-        )
+        point = PointModel(weights, mx=mx, precision=precision)
         if prompt.uses_automatic:
             assert prompt.class_label is not None
-            automatic = (
-                AutomaticModel(weights, (prompt.class_label,), mx=mx)
-                if precision == "float32"
-                else AutomaticModel(weights, (prompt.class_label,), mx=mx, precision=precision)
-            )
+            automatic = AutomaticModel(weights, (prompt.class_label,), mx=mx, precision=precision)
             joint = SharedPointAutomatic(point, automatic)
     except RuntimeError as exc:
         raise ModelExecutionError(f"{_NETWORK_FAILURE}: {exc}") from exc
@@ -616,11 +608,7 @@ def _segment(
         label=rules.checkpoint,
     )
     try:
-        model = (
-            AutomaticModel(weights, class_ids, mx=mx)
-            if precision == "float32"
-            else AutomaticModel(weights, class_ids, mx=mx, precision=precision)
-        )
+        model = AutomaticModel(weights, class_ids, mx=mx, precision=precision)
     except RuntimeError as exc:
         raise ModelExecutionError(f"{_NETWORK_FAILURE}: {exc}") from exc
     volume, affine = load_volume(image_file)

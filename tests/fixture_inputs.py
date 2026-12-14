@@ -14,7 +14,7 @@ if TYPE_CHECKING:
         StandInRuntime,
     )
 
-    from mlx_segment_ct._types import ArrayValue
+    from mlx_segment_ct._types import ArrayValue, Precision
 
 import numpy as np
 
@@ -82,7 +82,7 @@ class PointStandIn[ArrayT: ArrayValue, DtypeT: Float32Dtype]:
 
 
 class AutomaticModelStand[ArrayT: ArrayValue, DtypeT: Float32Dtype]:
-    """``AutomaticModel``-compatible stand-in for runner fixtures: (weights, class_ids, *, mx).
+    """``AutomaticModel``-compatible stand-in for runner fixtures.
 
     Scales are powers of two and offsets are dyadic, so products are exact and any
     fused multiply-add rounds like the unfused sum. A patch-local ramp makes classes
@@ -91,9 +91,15 @@ class AutomaticModelStand[ArrayT: ArrayValue, DtypeT: Float32Dtype]:
     """
 
     def __init__(
-        self, weights: object, class_ids: Sequence[int], *, mx: StandInRuntime[ArrayT, DtypeT]
+        self,
+        weights: object,
+        class_ids: Sequence[int],
+        *,
+        mx: StandInRuntime[ArrayT, DtypeT],
+        precision: Precision = "float32",
     ) -> None:
         """Initialize synthetic automatic-model parameters for the selected classes."""
+        del weights, precision
         self.mx = mx
         ids = np.asarray(class_ids, dtype=np.int64)
         shape = (1, len(ids), 1, 1, 1)
