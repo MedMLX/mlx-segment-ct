@@ -93,7 +93,6 @@ __all__ = [
     "SOURCE_REVISION",
     "Vista3dModel",
     "bundle_settings",
-    "load_ctmr_model",
     "load_model",
     "load_tensors",
     "previous_logits",
@@ -121,19 +120,6 @@ def load_model(
         precision=precision,
         interactive=interactive,
         tensor_loader=load_tensors,
-    )
-
-
-def load_ctmr_model(
-    *,
-    weights_path: str | os.PathLike[str] | None = None,
-    precision: Precision = "source-fp32",
-) -> Vista3dModel:
-    """Load NV-Segment-CTMR once to segment multiple CT or MRI scans."""
-    return load_model(
-        model="mlx-segment-ctmr",
-        weights_path=weights_path,
-        precision=precision,
     )
 
 

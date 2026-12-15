@@ -37,7 +37,7 @@ source .venv/bin/activate
 uv pip install "mlx-segment-ct>=0.4.3"
 ```
 
-The [development version](https://github.com/MedMLX/mlx-segment-ct/tree/dev) adds `load_model`, the `mlx-segment-ct` CLI, automatic NIfTI unit conversion, default `model="mlx-segment-ct"` and `source-fp32` precision naming.
+The package provides `load_model`, the `mlx-segment-ct` CLI, automatic NIfTI unit conversion, default `model="mlx-segment-ct"` and `source-fp32` precision naming.
 
 ## Run
 
