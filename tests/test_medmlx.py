@@ -672,7 +672,7 @@ def test_default_model_precision_and_session_reuse(
     assert medmlx.MODEL.get("peak_memory_gb") == 3.6
     assert medmlx.CTMR_MODEL.get("peak_memory_gb") == 5.2
     assert medmlx.MODEL.get("cohort") == "mlx_segment_ct.medmlx:load_model"
-    assert medmlx.CTMR_MODEL.get("cohort") == "mlx_segment_ct.medmlx:load_ctmr_model"
+    assert medmlx.CTMR_MODEL.get("cohort") == "mlx_segment_ct.medmlx:load_model"
 
     load_calls = 0
 

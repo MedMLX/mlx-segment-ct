@@ -66,7 +66,7 @@ CTMR_MODEL: ModelDeclaration = {
         {"images": {"image_path": {"modality": "MRI"}}},
     ],
     "run": "mlx_segment_ct.medmlx:run",
-    "cohort": "mlx_segment_ct.medmlx:load_ctmr_model",
+    "cohort": "mlx_segment_ct.medmlx:load_model",
     # Measured MLX peak for all classes of a 576x468x72 abdominal MRI; larger inputs need more.
     "peak_memory_gb": 5.2,
     "summary": (
