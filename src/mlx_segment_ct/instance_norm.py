@@ -4,16 +4,14 @@ from __future__ import annotations
 
 import struct
 from functools import lru_cache
-from itertools import count
 from math import prod
 from typing import TYPE_CHECKING, Literal
 
-from medmlx_core.typing import MlxRuntime
+from medmlx_core.typing import MetalKernel, MlxRuntime
 
 if TYPE_CHECKING:
     from mlx.core import array
 
-_NAMES = count()
 _HEADER = """#pragma clang fp contract(off)
 // Two float32 components retain the CPU accumulator's low-order terms.
 float2 accumulate(float2 total, float value) {
@@ -129,6 +127,20 @@ def _dims_array(
     return mx.array([groups, channels, tiles, size], dtype=mx.uint32)
 
 
+@lru_cache(maxsize=8)
+def _kernels(mx: MlxRuntime) -> dict[str, MetalKernel]:
+    return {
+        name: mx.fast.metal_kernel(
+            name=f"vista_instance_norm_{name}",
+            input_names=inputs,
+            output_names=outputs,
+            source=source,
+            header=_HEADER,
+        )
+        for name, (inputs, outputs, source) in _SOURCES.items()
+    }
+
+
 class InstanceNorm:
     """Two-pass moments and source-rounded affine for NCDHW InstanceNorm."""
 
@@ -138,17 +150,7 @@ class InstanceNorm:
         # eps as a float32 high part plus its residual; the coefficient kernel adds both.
         high = struct.unpack("f", struct.pack("f", eps))[0]
         self.eps = mx.array([high, eps - high], dtype=mx.float32)
-        namespace = next(_NAMES)
-        self.kernels = {
-            name: mx.fast.metal_kernel(
-                name=f"vista_instance_norm_{namespace}_{name}",
-                input_names=inputs,
-                output_names=outputs,
-                source=source,
-                header=_HEADER,
-            )
-            for name, (inputs, outputs, source) in _SOURCES.items()
-        }
+        self.kernels = _kernels(mx)
 
     def __call__(
         self,

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from typing import cast
 
 import pytest
 from medmlx_core.typing import MlxRuntime
@@ -26,6 +25,6 @@ def mx() -> MlxRuntime:
         pytest.skip("Native MLX execution requires accessible Apple Silicon Metal")
     from medmlx_core.runtime import import_mlx
 
-    module = cast("MlxRuntime", import_mlx())
+    module = import_mlx()
     module.set_default_device(module.gpu)
     return module
