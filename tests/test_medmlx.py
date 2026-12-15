@@ -53,6 +53,7 @@ from mlx_segment_ct.labels import (
 from mlx_segment_ct.restoration import ScoreRestorer
 
 if TYPE_CHECKING:
+    from medmlx_core.volumes import NiftiHeader
     from mlx.core import array
     from oracle_types import (
         CasesMetadata,
@@ -645,3 +646,101 @@ def test_streamed_score_labels_preserve_coverage_ties_and_small_positive_scores(
     expected = np.where(samples.max(axis=0) > 0, ids[samples.argmax(axis=0)], np.float32(0))
     expected[2, ~covered] = np.nan
     np.testing.assert_array_equal(actual[0], expected)
+
+
+def test_load_volume_converts_meter_and_micron_headers(tmp_path: Path) -> None:
+    """Meter and micron NIfTI headers scale affines to millimeters."""
+    data = np.ones((4, 4, 4), dtype=np.float32)
+    base_affine = np.diag([2.0, 3.0, 4.0, 1.0])
+    for unit_name, factor in (("meter", 1000.0), ("micron", 0.001)):
+        path = tmp_path / f"{unit_name}.nii.gz"
+        image = cast("OracleNiftiImage", nib.Nifti1Image(data, base_affine))
+        cast("NiftiHeader", image.header).set_xyzt_units(unit_name)
+        cast("OracleNiftiRuntime", nib).save(image, str(path))
+        loaded, affine = load_volume(path)
+        assert loaded.shape == (1, 4, 4, 4)
+        np.testing.assert_allclose(affine[:3], base_affine[:3] * factor, rtol=0, atol=1e-9)
+
+
+def test_default_model_precision_and_session_reuse(
+    tmp_path: Path,
+    weights_dir: Path,
+    stand_ins: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """run() defaults to mlx-segment-ct / source-fp32, and load_model() reuses weights."""
+    assert medmlx.MODEL.get("peak_memory_gb") == 3.6
+    assert medmlx.CTMR_MODEL.get("peak_memory_gb") == 5.2
+    assert medmlx.MODEL.get("cohort") == "mlx_segment_ct.medmlx:load_model"
+    assert medmlx.CTMR_MODEL.get("cohort") == "mlx_segment_ct.medmlx:load_ctmr_model"
+
+    load_calls = 0
+
+    def counting_loader(path: Path, **kwargs: object) -> dict[str, HostArray]:
+        nonlocal load_calls
+        load_calls += 1
+        return empty_weights(path, **kwargs)
+
+    monkeypatch.setattr(medmlx, "load_tensors", counting_loader)
+    data, info = load_fixture("medmlx_segment")
+    case = cast("SegmentMetadata", cast("CasesMetadata", info)["cases"]["ras_ties"])
+    source = write_nifti(tmp_path / "ras_ties.nii.gz", data["ras_ties::nifti"])
+
+    one_shot = medmlx.run(
+        image_path=str(source),
+        weights_path=str(weights_dir),
+        output_dir=str(tmp_path / "one_shot"),
+        classes=case["label_prompt"],
+        restoration="bundle",
+    )
+    assert one_shot["details"]["checkpoint"] == "NV-Segment-CT"
+    assert one_shot["details"]["precision"] == "source-fp32"
+    assert_saved(Path(one_shot["outputs"]["mask"]), data, "ras_ties::mask")
+    assert load_calls == 1
+
+    with pytest.raises(InvalidInputError, match="precision"):
+        cast("RawRunner", medmlx.run)(
+            image_path=str(source),
+            weights_path=str(weights_dir),
+            output_dir=str(tmp_path / "bad_prec"),
+            precision="float32",
+        )
+
+    with medmlx.load_model(weights_path=weights_dir) as session:
+        assert load_calls == 2
+        first = session.run(
+            image_path=str(source),
+            output_dir=str(tmp_path / "cohort_1"),
+            classes=case["label_prompt"],
+            restoration="bundle",
+        )
+        second = session.run(
+            image_path=str(source),
+            output_dir=str(tmp_path / "cohort_2"),
+            classes=case["label_prompt"],
+            restoration="bundle",
+        )
+    assert load_calls == 2
+    assert_saved(Path(first["outputs"]["mask"]), data, "ras_ties::mask")
+    assert_saved(Path(second["outputs"]["mask"]), data, "ras_ties::mask")
+    with pytest.raises(RuntimeError, match="closed"):
+        session.run(image_path=str(source), output_dir=str(tmp_path / "closed"))
+
+
+def test_cli_labels_outputs_bundle_vocabularies(capsys: pytest.CaptureFixture[str]) -> None:
+    """The CLI prints JSON label tables for both bundles."""
+    import json
+
+    from mlx_segment_ct.cli import main
+
+    assert main(["labels"]) == 0
+    ct_labels = json.loads(capsys.readouterr().out)
+    assert ct_labels["0"] == "background"
+    assert ct_labels["1"] == "liver"
+    assert len(ct_labels) == len(LABELS)
+
+    assert main(["labels", "--model", "mlx-segment-ctmr"]) == 0
+    ctmr_labels = json.loads(capsys.readouterr().out)
+    assert ctmr_labels["0"] == "background"
+    assert ctmr_labels["255"] == "Left-AnG---angular-gyrus"
+    assert len(ctmr_labels) == len(CTMR_LABELS)

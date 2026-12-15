@@ -1,6 +1,6 @@
 <div align="center">
 
-# MLX-Segment-CT
+# VISTA-3D
 
 Segment CT or MRI by structure name or automatically. VISTA-3D also accepts clicks on CT.
 
@@ -37,20 +37,29 @@ source .venv/bin/activate
 uv pip install "mlx-segment-ct>=0.4.3"
 ```
 
+The [development version](https://github.com/MedMLX/mlx-segment-ct/tree/dev) adds `load_model`, the `mlx-segment-ct` CLI, automatic NIfTI unit conversion, default `model="mlx-segment-ct"` and `source-fp32` precision naming.
+
 ## Run
 
 ```python
-from mlx_segment_ct import run
+from mlx_segment_ct import load_model, run
 
-run(model="mlx-segment-ct", image_path="ct.nii.gz", output_dir="all")
+run(image_path="ct.nii.gz", output_dir="all")
+run(image_path="ct.nii.gz", output_dir="organs", classes="liver, spleen")
 run(
-    model="mlx-segment-ct", image_path="ct.nii.gz", output_dir="organs",
-    classes="liver, spleen",
-)
-run(
-    model="mlx-segment-ct", image_path="ct.nii.gz", output_dir="points",
+    image_path="ct.nii.gz", output_dir="points",
     points=[[40, 50, 30], [44, 51, 30]], point_labels=[1, 0],
 )
+run(model="mlx-segment-ctmr", image_path="mri.nii.gz", output_dir="mri_all")
+
+with load_model() as vista:
+    vista.run(image_path="ct1.nii.gz", output_dir="out1", classes="liver")
+    vista.run(image_path="ct2.nii.gz", output_dir="out2", classes="liver")
+```
+
+```sh
+mlx-segment-ct predict --image-path ct.nii.gz --output-dir organs --classes '["liver", "spleen"]'
+mlx-segment-ct labels --model mlx-segment-ct
 ```
 
 The click coordinates are examples: use `(x, y, z)` voxels inside your image and its
@@ -72,7 +81,7 @@ A local weights folder holds `automatic.safetensors` and `correction.safetensors
 
 | Argument | Meaning |
 | --- | --- |
-| `model` | `"mlx-segment-ct"` or `"mlx-segment-ctmr"` |
+| `model` | `"mlx-segment-ct"` (default) or `"mlx-segment-ctmr"` |
 | `image_path` | One CT in NIfTI (`.nii` or `.nii.gz`); CT or MRI with NV-Segment-CTMR |
 | `output_dir` | Directory for `mask.nii.gz` |
 | `weights_path` | Optional folder with `automatic.safetensors`, plus `correction.safetensors` for points |
@@ -83,7 +92,7 @@ A local weights folder holds `automatic.safetensors` and `correction.safetensors
 | `interactive` | Require point mode; clicks select it anyway |
 | `modality` | CTMR all-classes set without prompts: `"MRI_BODY"` (default), `"CT_BODY"` or `"MRI_BRAIN"` |
 | `restoration` | `"scores"` (default) or `"bundle"` (see below) |
-| `precision` | `"float32"` (default), `"fast-fp32"` or `"fast-fp16"` |
+| `precision` | `"source-fp32"` (default), `"fast-fp32"` or `"fast-fp16"` |
 | `overwrite` | `False` by default; an existing mask is replaced only when `True` |
 
 - **Mask:** float32 global labels with the source shape and affine, in a new NIfTI
@@ -162,8 +171,7 @@ Both agree on a 1.5 mm source.
 
 ### Limits
 
-- **Input:** voxels must be finite. Spatial units must be millimeters or unknown
-  (assumed millimeters); files marked in meters or microns are rejected.
+- **Input:** voxels must be finite. Meter and micron NIfTI spatial headers convert to millimeters automatically; unspecified units count as millimeters.
 
 ### Python API
 

@@ -238,6 +238,11 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/13/ed/5a1ea59a24e2ce883cd043a1b0f55406d79f524c34e73ac653be2b8628b4/medmlx_core-0.3.7-py3-none-any.whl", hash = "sha256:80a3752046c70bb2093f7325d580d45d65c6ff49d571d508aa69c8e14d24119e", size = 207628, upload-time = "2026-12-15T03:25:03.161Z" },
 ]
 
+[package.optional-dependencies]
+nifti = [
+    { name = "nibabel" },
+]
+
 [[package]]
 name = "mlx"
 version = "0.32.5"
@@ -272,7 +277,7 @@ name = "mlx-segment-ct"
 version = "0.4.3"
 source = { editable = "." }
 dependencies = [
-    { name = "medmlx-core" },
+    { name = "medmlx-core", extra = ["nifti"] },
     { name = "mlx" },
     { name = "nibabel" },
     { name = "numpy" },
@@ -296,7 +301,7 @@ dev = [
 requires-dist = [
     { name = "einops", marker = "extra == 'dev'", specifier = ">=0.8,<1" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.140,<7" },
-    { name = "medmlx-core", specifier = ">=0.3.7,<0.4" },
+    { name = "medmlx-core", extras = ["nifti"], specifier = ">=0.3.7,<0.4" },
     { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = "==0.32.5" },
     { name = "monai", marker = "extra == 'dev'", specifier = "==1.6.1" },
     { name = "nibabel", specifier = ">=5.3,<6" },
@@ -305,7 +310,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.4,<10" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.13,<1" },
     { name = "scikit-image", marker = "extra == 'dev'", specifier = ">=0.25,<1" },
-    { name = "scipy", specifier = ">=1.14,<2" },
+    { name = "scipy", specifier = ">=1.18,<2" },
     { name = "scipy-stubs", marker = "extra == 'dev'", specifier = "==1.18.1.1" },
     { name = "torch", marker = "extra == 'dev'", specifier = ">=2.13,<3" },
 ]

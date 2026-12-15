@@ -49,16 +49,16 @@ class FeatureModel:
         *,
         mx: MlxRuntime,
         branch: str,
-        precision: Precision = "float32",
+        precision: Precision = "source-fp32",
     ):
         """Initialize the native shared feature graph and its selected branch."""
-        if precision not in ("float32", "fast-fp32", "fast-fp16"):
+        if precision not in ("source-fp32", "fast-fp32", "fast-fp16"):
             raise ValueError(f"Unknown VISTA3D precision {precision!r}")
         self.weights = weights
         self.mx = mx
         self.branch = branch
         self.precision: Precision = precision
-        self._use_nax = precision != "float32" and nax_available(mx)
+        self._use_nax = precision != "source-fp32" and nax_available(mx)
         self._packed_cache = PackedWeightCache()
         self._ones: dict[int, array] = {}
         self._zero_biases: dict[int, array] = {}
@@ -425,7 +425,7 @@ class AutomaticModel(FeatureModel):
         class_ids: Sequence[int],
         *,
         mx: MlxRuntime,
-        precision: Precision = "float32",
+        precision: Precision = "source-fp32",
     ):
         """Initialize the automatic segmentation head for selected class IDs."""
         super().__init__(weights, mx=mx, branch="up_layers_auto", precision=precision)

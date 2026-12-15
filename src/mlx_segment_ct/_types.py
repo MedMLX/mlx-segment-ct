@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 type Checkpoint = Literal["NV-Segment-CT", "NV-Segment-CTMR"]
 type ModelId = Literal["mlx-segment-ct", "mlx-segment-ctmr"]
 type Modality = Literal["CT_BODY", "MRI_BODY", "MRI_BRAIN"]
-type Precision = Literal["float32", "fast-fp32", "fast-fp16"]
+type Precision = Literal["source-fp32", "fast-fp32", "fast-fp16"]
 type Restoration = Literal["scores", "bundle"]
 
 type NumericScalar = (
@@ -202,7 +202,7 @@ type RunResult = _RunResult[PublishedDetails, Outputs]
 
 
 class RunArguments(TypedDict, total=False):
-    model: Required[ModelId]
+    model: ModelId
     image_path: str | PathLike[str]
     weights_path: str | PathLike[str]
     output_dir: str | PathLike[str]

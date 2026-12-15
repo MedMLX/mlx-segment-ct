@@ -213,19 +213,11 @@ class RestorationGrid:
 def load_volume(path: Path) -> tuple[FloatArray, DoubleArray]:
     """``LoadImaged(image_only=True)`` and ``EnsureChannelFirstd`` via ``read_monai_volume``.
 
-    Reads a 3D NIfTI-1/2 volume, optionally with one trailing channel. Header
-    spatial units must be millimeters or unknown (code 0 or 2), with unknown
-    assumed to mean millimeters; explicit meter or micron units are rejected.
-    Returns the float32 ``(1, X, Y, Z)`` array and float64 affine.
+    Reads a 3D NIfTI-1/2 volume, optionally with one trailing channel. Meter
+    and micron spatial headers convert to millimeters automatically; unspecified
+    units count as millimeters. Returns float32 ``(1, X, Y, Z)`` and float64 affine.
     """
     volume = read_monai_volume(path, role="NV-Segment-CT", allow_singleton_channel=True)
-    unit_code = int(volume.header["xyzt_units"]) & 0x07
-    if unit_code not in (0, 2):
-        spatial_units = {1: "meter", 3: "micron"}.get(unit_code, str(unit_code))
-        raise InvalidInputError(
-            f"NV-Segment-CT spatial units are {spatial_units!r}; convert the affine "
-            "and header to millimeters before inference"
-        )
     return volume.data[None], volume.affine
 
 

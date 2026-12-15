@@ -96,7 +96,7 @@ class AutomaticModelStand[ArrayT: ArrayValue, DtypeT: Float32Dtype]:
         class_ids: Sequence[int],
         *,
         mx: StandInRuntime[ArrayT, DtypeT],
-        precision: Precision = "float32",
+        precision: Precision = "source-fp32",
     ) -> None:
         """Initialize synthetic automatic-model parameters for the selected classes."""
         del weights, precision

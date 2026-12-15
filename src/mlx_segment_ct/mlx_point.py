@@ -26,7 +26,7 @@ class PointModel(FeatureModel):
         weights: dict[str, array],
         *,
         mx: MlxRuntime,
-        precision: Precision = "float32",
+        precision: Precision = "source-fp32",
     ):
         """Initialize the native point-conditioned correction network."""
         super().__init__(weights, mx=mx, branch="up_layers", precision=precision)
