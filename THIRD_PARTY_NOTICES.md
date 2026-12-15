@@ -28,8 +28,7 @@ Copyright (c) MONAI Consortium. Licensed under the Apache License, Version 2.0;
 the license is included at [MONAI_LICENSE](#monai-license-full-text).
 The Torch implementation was ported to MLX/NumPy/SciPy, preserving window order,
 coverage, point filtering and component decisions. MetaTensor handling stays
-with the caller. Source was read from the frozen RadNN `cbaa1ac` MONAI tree and
-the supplied MONAI 1.6.0 environment.
+with the caller. Source was read from the supplied MONAI 1.6.0 environment.
 
 The network implementation derives from NV-Segment-CT / VISTA-3D and its MONAI
 networks, as recorded in README.md. Pretrained weights are not redistributed.

@@ -2,7 +2,7 @@
 
 # MLX-Segment-CT
 
-Segment CT scans with NVIDIA VISTA-3D, automatically or with labels and clicks.
+Segment CT or MRI by structure name or automatically. VISTA-3D also accepts clicks on CT.
 
 [![PyPI](https://img.shields.io/pypi/v/mlx-segment-ct)](https://pypi.org/project/mlx-segment-ct/)
 [![Python](https://img.shields.io/pypi/pyversions/mlx-segment-ct)](https://pypi.org/project/mlx-segment-ct/)
@@ -14,7 +14,7 @@ Segment CT scans with NVIDIA VISTA-3D, automatically or with labels and clicks.
 
 <a href="https://medmlx.org/models/mlx-segment-ct/"><img src="https://raw.githubusercontent.com/MedMLX/mlx-segment-ct/main/docs/showcase.webp" alt="VISTA-3D CT segmentation with rotating 3D anatomy and axial slices" width="100%"></a>
 
-<sub>AMOS22 abdominal CT with VISTA-3D labels. Showcase image shared under CC BY-SA 4.0.</sub>
+<sub>VISTA-3D labels on an [AMOS22](https://doi.org/10.5281/zenodo.7262581) abdominal CT (Ji et al., 2022). Image shared under CC BY-SA 4.0.</sub>
 
 [Model guide](https://medmlx.org/models/mlx-segment-ct/) · [CT weights](https://huggingface.co/MedMLX/vista3d-ct-mlx) · [CTMR weights](https://huggingface.co/MedMLX/vista3d-ctmr-mlx) · [Original model](https://github.com/NVIDIA-Medtech/NV-Segment-CTMR)
 
