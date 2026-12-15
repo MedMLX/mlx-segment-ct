@@ -13,41 +13,51 @@ import json
 import platform
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import cast
 
-import nibabel as nib
 import numpy as np
-import torch
-from monai import __version__ as monai_version
-from monai.transforms import (
-    Compose,
-    CropForegroundd,
-    EnsureChannelFirstd,
-    EnsureTyped,
-    Invertd,
-    LoadImaged,
-    Orientationd,
-    SaveImaged,
-    ScaleIntensityRanged,
-    Spacingd,
+from _reference_env import (
+    default_ct_path,
+    default_test_data_path,
+    encode_json,
+    monai_transforms,
+    monai_version_string,
+    nibabel_api,
+    save_archive,
+    torch_api,
 )
+from numpy.typing import ArrayLike
 
 
 def main() -> None:
     """Recompute MONAI preprocessing and inverse labels on real image crops."""
-    cache = Path.home() / ".cache/medmlx/test-data"
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ct", type=Path, default=cache / "hcc_063_ct.nii.gz")
-    parser.add_argument("--liver", type=Path, default=cache / "hcc_063_liver.nii.gz")
-    parser.add_argument("--tumor", type=Path, default=cache / "hcc_063_tumor.nii.gz")
+    parser.add_argument("--ct", type=Path, default=default_ct_path())
+    parser.add_argument(
+        "--liver",
+        type=Path,
+        default=default_test_data_path("MEDMLX_TEST_LIVER", "hcc_063_liver.nii.gz"),
+    )
+    parser.add_argument(
+        "--tumor",
+        type=Path,
+        default=default_test_data_path("MEDMLX_TEST_TUMOR", "hcc_063_tumor.nii.gz"),
+    )
     parser.add_argument("--output", type=Path, default=Path("work/real-reference"))
     args = parser.parse_args()
+    monai_version = monai_version_string()
     if monai_version != "1.6.0":
         raise RuntimeError(f"Expected MONAI 1.6.0, got {monai_version}")
+    torch = torch_api()
+    nib = nibabel_api()
+    mt = monai_transforms()
     torch.set_num_threads(4)
     images = [nib.load(path) for path in (args.ct, args.liver, args.tumor)]
     ct, liver, tumor = images
     for image in (liver, tumor):
-        if image.shape != ct.shape or not np.allclose(image.affine, ct.affine, atol=1e-5, rtol=0):
+        if image.shape != ct.shape or not np.allclose(
+            image.affine, ct.affine, atol=1e-5, rtol=0
+        ):
             raise ValueError("HCC-TACE CT and segmentation grids do not match")
     ct_data = np.asarray(ct.dataobj, dtype=np.float32)
     liver_data = np.asarray(liver.dataobj) != 0
@@ -59,33 +69,34 @@ def main() -> None:
     )
     with np.load(reference_path, allow_pickle=False) as archive:
         previous = dict(archive)
-    info = json.loads(str(previous["metadata"]))
-    arrays = {
-        "real_metadata": np.asarray(
-            json.dumps(
-                {
-                    "source": "HCC-TACE-Seg HCC_063 contrast CT, liver and tumor masks",
-                    "bundle_revision": "f9f5f51b589e5dc9c23c453cf5138398e4084056",
-                    "reference_backend": f"{platform.system().lower()}-{platform.machine()}-cpu",
-                    "monai_version": monai_version,
-                    "torch_version": torch.__version__,
-                    "numpy_version": np.__version__,
-                    "nibabel_version": nib.__version__,
-                }
-            )
+    info = cast(dict[str, object], json.loads(str(previous["metadata"])))
+    cases = cast(dict[str, object], info["cases"])
+    arrays: dict[str, ArrayLike] = {
+        "real_metadata": encode_json(
+            {
+                "source": "HCC-TACE-Seg HCC_063 contrast CT, liver and tumor masks",
+                "bundle_revision": "f9f5f51b589e5dc9c23c453cf5138398e4084056",
+                "reference_backend": f"{platform.system().lower()}-{platform.machine()}-cpu",
+                "monai_version": monai_version,
+                "torch_version": torch.__version__,
+                "numpy_version": np.__version__,
+                "nibabel_version": nib.__version__,
+            }
         )
     }
-    header_only = {"metadata": previous["metadata"]}
-    transform = Compose(
+    header_only: dict[str, ArrayLike] = {"metadata": previous["metadata"]}
+    transform = mt.Compose(
         [
-            LoadImaged(keys=("image", "label"), image_only=True),
-            EnsureChannelFirstd(keys=("image", "label")),
-            EnsureTyped(keys=("image", "label"), device="cpu", track_meta=True),
-            Spacingd(keys=("image", "label"), pixdim=(1.5, 1.5, 1.5), mode=("bilinear", "nearest")),
-            CropForegroundd(
+            mt.LoadImaged(keys=("image", "label"), image_only=True),
+            mt.EnsureChannelFirstd(keys=("image", "label")),
+            mt.EnsureTyped(keys=("image", "label"), device="cpu", track_meta=True),
+            mt.Spacingd(
+                keys=("image", "label"), pixdim=(1.5, 1.5, 1.5), mode=("bilinear", "nearest")
+            ),
+            mt.CropForegroundd(
                 keys=("image", "label"), source_key="image", allow_smaller=True, margin=10
             ),
-            ScaleIntensityRanged(
+            mt.ScaleIntensityRanged(
                 keys="image",
                 a_min=-963.8247715525971,
                 a_max=1053.678477684517,
@@ -93,13 +104,16 @@ def main() -> None:
                 b_max=1,
                 clip=True,
             ),
-            Orientationd(keys=("image", "label"), axcodes="RAS"),
+            mt.Orientationd(keys=("image", "label"), axcodes="RAS"),
         ]
+    )
+    invert_tf = mt.Invertd(
+        keys="pred", transform=transform, orig_keys="image", nearest_interp=True
     )
     args.output.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="medmlx-geometry-") as temp:
         root = Path(temp)
-        for name in info["cases"]:
+        for name in cases:
             header_key = f"{name}::geometry_header"
             if header_key in previous:
                 header_bytes = previous[header_key].tobytes()
@@ -128,12 +142,10 @@ def main() -> None:
             prepared = transform({"image": str(image_path), "label": str(label_path)})
             prediction = prepared["label"].clone()
             prepared["pred"] = prediction
-            result = Invertd(
-                keys="pred", transform=transform, orig_keys="image", nearest_interp=True
-            )(prepared)
+            result = invert_tf(dict(prepared))
             result["pred"] = torch.nan_to_num(result["pred"], nan=255.0)
             output = root / name
-            SaveImaged(
+            mt.SaveImaged(
                 keys="pred",
                 output_dir=str(output),
                 output_postfix="restored",
@@ -142,7 +154,7 @@ def main() -> None:
                 resample=False,
                 output_dtype=np.float32,
                 print_log=False,
-            )(result)
+            )(dict(result))
             saved = nib.load(output / f"{name}_restored.nii.gz")
             arrays.update(
                 {
@@ -161,8 +173,8 @@ def main() -> None:
                 }
             )
             header_only[header_key] = np.frombuffer(header_bytes, dtype=np.uint8)
-    np.savez_compressed(args.output / "medmlx_geometry.npz", **arrays)
-    np.savez_compressed(reference_path, **header_only)
+    save_archive(args.output / "medmlx_geometry.npz", arrays)
+    save_archive(reference_path, header_only)
 
 
 if __name__ == "__main__":

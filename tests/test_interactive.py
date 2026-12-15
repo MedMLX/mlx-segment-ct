@@ -108,7 +108,7 @@ def replay_models(
     """Route the runner's native boundaries to host arrays and recorded models."""
     monkeypatch.setattr("medmlx_core.runtime.import_mlx", lambda: HostArrays)
     monkeypatch.setattr(medmlx, "_load_point_weights", empty_weights)
-    monkeypatch.setattr(medmlx, "load_weights", empty_weights)
+    monkeypatch.setattr(medmlx, "load_tensors", empty_weights)
     monkeypatch.setattr("mlx_segment_ct.mlx_point.PointModel", point)
     def joint(
         point: PointPredictor[HostArray], automatic: Callable[[HostArray], HostArray]

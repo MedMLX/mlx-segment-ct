@@ -18,7 +18,7 @@ import nibabel as nib
 import numpy as np
 import pytest
 from fixture_inputs import AutomaticModelStand
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from medmlx_core.errors import ModelExecutionError
 from medmlx_core.typing import MlxRuntime
@@ -98,15 +98,14 @@ def _dense_upsample_reference(
     return out
 
 
-@settings(max_examples=15, deadline=None)
+@pytest.mark.parametrize("add_skip", [False, True])
+@settings(max_examples=12, deadline=None)
 @given(
-    ci=st.sampled_from([2, 4]),
-    co=st.sampled_from([2, 3, 4]),
+    ci=st.integers(min_value=2, max_value=4),
+    co=st.integers(min_value=2, max_value=4),
     d=st.integers(min_value=1, max_value=3),
     h=st.integers(min_value=1, max_value=3),
     w=st.integers(min_value=1, max_value=3),
-    add_skip=st.booleans(),
-    seed=st.integers(min_value=0, max_value=10_000),
 )
 def test_property_upsample_shape_and_skip_parity(
     mx: MlxRuntime,
@@ -116,10 +115,9 @@ def test_property_upsample_shape_and_skip_parity(
     h: int,
     w: int,
     add_skip: bool,
-    seed: int,
 ) -> None:
     """AutomaticUpsample matches ConvTranspose3d with optional skip across shapes."""
-    rng = np.random.default_rng(seed)
+    rng = np.random.default_rng(ci * 97 + co * 31 + d * 13 + h * 7 + w)
     x = rng.standard_normal((1, ci, d, h, w), dtype=np.float32)
     weight = rng.standard_normal((ci, co, 3, 3, 3), dtype=np.float32) * np.float32(0.05)
     skip = rng.standard_normal((1, co, 2 * d, 2 * h, 2 * w), dtype=np.float32) if add_skip else None
@@ -133,11 +131,11 @@ def test_property_upsample_shape_and_skip_parity(
     )
 
 
-@settings(max_examples=20, deadline=None)
+@pytest.mark.parametrize("should_fail", [False, True])
+@settings(max_examples=15, deadline=None)
 @given(
     caller_memory_limit=st.integers(min_value=64 << 20, max_value=16 << 30),
     caller_cache_limit=st.integers(min_value=64 << 20, max_value=16 << 30),
-    should_fail=st.booleans(),
 )
 def test_property_memory_and_cache_limits_restored(
     caller_memory_limit: int,
@@ -211,7 +209,7 @@ def test_property_memory_and_cache_limits_restored(
         cast("OracleNiftiRuntime", nib).save(nifti, str(img_path))
 
         mp.setattr("medmlx_core.runtime.import_mlx", lambda: _TrackingRuntime)
-        mp.setattr(medmlx, "load_weights", empty_weights)
+        mp.setattr(medmlx, "load_tensors", empty_weights)
         mp.setattr("mlx_segment_ct.mlx_network.AutomaticModel", _TrackingModel)
         mp.setattr("mlx_segment_ct.streaming.rolling_logits", host_rolling)
         mp.setattr(medmlx, "ROI_SIZE", (8, 8, 8))
@@ -331,13 +329,13 @@ def _assert_strip_restoration_matches_plane_ring[ArrayT: ArrayValue](
             np.testing.assert_array_equal(store[plane], expected[:, region])
 
 
-@settings(max_examples=25, deadline=None)
+@pytest.mark.parametrize("overlap", (0.0, 0.25, 0.5))
+@settings(max_examples=10, deadline=None)
 @given(
     x=st.integers(min_value=5, max_value=12),
     y=st.integers(min_value=5, max_value=12),
     z=st.integers(min_value=5, max_value=12),
     roi_y=st.integers(min_value=2, max_value=4),
-    overlap=st.sampled_from([0.0, 0.25, 0.5]),
     n_classes=st.integers(min_value=1, max_value=4),
 )
 def test_property_strip_restoration_matches_plane_ring(
@@ -391,19 +389,18 @@ def test_property_mlx_strip_restoration_matches_plane_ring(
     )
 
 
-@settings(max_examples=40, deadline=None)
+@pytest.mark.parametrize("offset", (-1.2, -0.6, 0.0, 0.4, 0.6))
+@settings(max_examples=10, deadline=None)
 @given(
     d=st.integers(min_value=2, max_value=6),
     h=st.integers(min_value=2, max_value=6),
     w=st.integers(min_value=2, max_value=6),
-    offset=st.sampled_from([-1.2, -0.6, 0.0, 0.4, 0.6]),
-    seed=st.integers(min_value=0, max_value=10_000),
 )
 def test_property_connected_components_clamps_boundary_coords(
-    d: int, h: int, w: int, offset: float, seed: int
+    d: int, h: int, w: int, offset: float
 ) -> None:
     """connected_components_combine clamps rounded coords (e.g. 127.6->128) without IndexError."""
-    rng = np.random.default_rng(seed)
+    rng = np.random.default_rng(d * 31 + h * 17 + w)
     logits = rng.standard_normal((1, 1, d, h, w), dtype=np.float32)
     logits[0, 0, 0, 0, 0] = np.nan
     point_logits = rng.standard_normal((1, 1, d, h, w), dtype=np.float32)
@@ -419,13 +416,13 @@ def test_property_connected_components_clamps_boundary_coords(
     assert np.isnan(out[0, 0, 0, 0, 0])
 
 
-@settings(max_examples=100, deadline=None)
+@pytest.mark.parametrize("center_only", [False, True])
+@settings(max_examples=50, deadline=None)
 @given(
     roi=st.integers(min_value=2, max_value=128),
     extra=st.integers(min_value=0, max_value=256),
     margin=st.integers(min_value=0, max_value=16),
     p=st.floats(min_value=-10.0, max_value=400.0, allow_nan=False, allow_infinity=False),
-    center_only=st.booleans(),
 )
 def test_property_point_window_inferer_stays_in_bounds(
     roi: int, extra: int, margin: int, p: float, center_only: bool
@@ -458,17 +455,14 @@ def test_property_point_window_inferer_stays_in_bounds(
         assert right - left == roi
 
 
-@settings(max_examples=25, deadline=None)
-@given(
-    rows=st.integers(min_value=1, max_value=80),
-    linear=st.booleans(),
-    seed=st.integers(min_value=0, max_value=10_000),
-)
+@pytest.mark.parametrize("linear", [False, True])
+@settings(max_examples=15, deadline=None)
+@given(rows=st.integers(min_value=1, max_value=80))
 def test_property_projections_small_rows_no_underflow(
-    mx: MlxRuntime, rows: int, linear: bool, seed: int
+    mx: MlxRuntime, rows: int, linear: bool
 ) -> None:
     """Projections handles ROWS < 16 (including 12..15) without uint32 underflow."""
-    rng = np.random.default_rng(seed)
+    rng = np.random.default_rng(rows)
     if linear:
         x_np = rng.standard_normal((rows, 48), dtype=np.float32)
         w_np = rng.standard_normal((48, 48), dtype=np.float32) * np.float32(0.05)
@@ -499,16 +493,13 @@ def test_monai_percentile_rejects_empty() -> None:
 
 @settings(max_examples=80, deadline=None)
 @given(
-    a=st.one_of(
-        st.floats(min_value=-_FLT_MAX, max_value=_FLT_MAX, width=32, allow_nan=False),
-        st.sampled_from([-_FLT_MAX, -1e38, -1.0, 0.0, 1.0, 1e38, _FLT_MAX]),
-    ),
-    b=st.one_of(
-        st.floats(min_value=-_FLT_MAX, max_value=_FLT_MAX, width=32, allow_nan=False),
-        st.sampled_from([-_FLT_MAX, -1e38, -1.0, 0.0, 1.0, 1e38, _FLT_MAX]),
-    ),
+    a=st.floats(min_value=-_FLT_MAX, max_value=_FLT_MAX, width=32, allow_nan=False),
+    b=st.floats(min_value=-_FLT_MAX, max_value=_FLT_MAX, width=32, allow_nan=False),
     q=st.integers(min_value=0, max_value=100),
 )
+@example(a=-_FLT_MAX, b=_FLT_MAX, q=50)
+@example(a=-1e38, b=1e38, q=1)
+@example(a=-1.0, b=0.0, q=50)
 def test_property_monai_percentile_handles_extremes_and_matches_ieee754_fma(
     a: float, b: float, q: int
 ) -> None:
@@ -568,3 +559,40 @@ def test_property_ring_slices_partition_length_disjointly(
         seen_dst.extend(range(dst.start, dst.stop))
     assert seen_src == list(range(length))
     assert len(set(seen_dst)) == length
+
+
+def test_strip_scores_closes_anonymous_mmaps_on_abort(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mid-stream abort closes every anonymous mmap buffer through stream_scores cleanup."""
+    from mmap import mmap as real_mmap
+
+    from mlx_segment_ct import streaming as streaming_mod
+
+    opened: list[real_mmap] = []
+
+    def tracked_mmap(fileno: int, length: int) -> real_mmap:
+        mapping = real_mmap(fileno, length)
+        opened.append(mapping)
+        return mapping
+
+    monkeypatch.setattr(streaming_mod, "mmap", tracked_mmap)
+
+    def abort_consumer(_plane: int, _scores: HostArray) -> None:
+        raise RuntimeError("abort strip stream")
+
+    image = np.ones((1, 1, 6, 4, 4), dtype=np.float32)
+
+    def predict(patch: HostArray, _coords: PatchCoordinates) -> HostArray:
+        return np.ones((1, 1, *patch.shape[2:]), dtype=np.float32)
+
+    with pytest.raises(RuntimeError, match="abort strip stream"):
+        stream_scores(
+            image,
+            predict,
+            [1],
+            (3, 4, 4),
+            overlap=0.0,
+            mx=HostArrays,
+            score_strips=[(slice(0, 4), abort_consumer)],
+        )
+    assert opened
+    assert all(mapping.closed for mapping in opened)

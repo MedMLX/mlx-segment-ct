@@ -6,27 +6,35 @@ import argparse
 import json
 import platform
 from pathlib import Path
+from typing import cast
 
-import nibabel as nib
 import numpy as np
 import scipy
-import skimage
-import torch
-from monai import __version__ as monai_version
-from monai.apps.vista3d.inferer import point_based_window_inferer
+from _reference_env import (
+    MonaiImagePredictor,
+    default_ct_path,
+    encode_json,
+    monai_version_string,
+    nibabel_api,
+    point_inferer_fn,
+    skimage_version_string,
+    torch_api,
+)
 from record_full_network_reference import seeded_model
 
 
 def main() -> None:
     """Recompute class and point outputs using upstream seeded networks."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--ct", type=Path, default=Path.home() / ".cache/medmlx/test-data/hcc_063_ct.nii.gz"
-    )
+    parser.add_argument("--ct", type=Path, default=default_ct_path())
     parser.add_argument("--references", type=Path, default=Path("work/real-reference"))
     args = parser.parse_args()
+    monai_version = monai_version_string()
     if monai_version != "1.6.0":
         raise RuntimeError(f"Expected MONAI 1.6.0, got {monai_version}")
+    torch = torch_api()
+    nib = nibabel_api()
+    infer_points = point_inferer_fn()
     torch.set_num_threads(4)
     ct = np.asarray(nib.load(args.ct).dataobj, dtype=np.float32)
     fixtures = Path(__file__).resolve().parents[1] / "tests/fixtures/darwin-arm64-cpu"
@@ -40,10 +48,10 @@ def main() -> None:
         "numpy_version": np.__version__,
         "nibabel_version": nib.__version__,
         "scipy_version": scipy.__version__,
-        "scikit_image_version": skimage.__version__,
+        "scikit_image_version": skimage_version_string(),
     }
-    automatic = None
-    point = None
+    automatic: MonaiImagePredictor | None = None
+    point: MonaiImagePredictor | None = None
     for name in (
         "automatic_subset",
         "point_target_1",
@@ -56,7 +64,7 @@ def main() -> None:
         path = fixtures / f"{name}.npz"
         with np.load(path, allow_pickle=False) as archive:
             old = dict(archive)
-        info = json.loads(str(old["metadata"]))
+        info = cast(dict[str, object], json.loads(str(old["metadata"])))
         info.pop("output_parts", None)
         info.update(
             torch_version=torch.__version__,
@@ -74,22 +82,25 @@ def main() -> None:
             0,
             1,
         )[None, None]
+        weight_shapes = cast(dict[str, list[int]], info["weight_shapes"])
         if name == "automatic_subset" and automatic is None:
-            automatic = seeded_model(info["weight_shapes"], int(old["weight_seed"]))
+            automatic = seeded_model(weight_shapes, int(old["weight_seed"]))
         if name.startswith("point_") and point is None:
-            point = seeded_model(info["weight_shapes"], int(old["weight_seed"]))
+            point = seeded_model(weight_shapes, int(old["weight_seed"]))
         with torch.no_grad():
             if name == "automatic_subset":
-                assert automatic is not None
+                if automatic is None:
+                    raise RuntimeError("Automatic model missing for automatic_subset")
                 output = automatic(
                     torch.from_numpy(image),
                     class_vector=torch.from_numpy(old["class_ids"])[:, None],
                     transpose=True,
                 ).numpy()
             elif name == "point_previous":
-                assert point is not None
+                if point is None:
+                    raise RuntimeError("Point model missing for point_previous")
                 output = (
-                    point_based_window_inferer(
+                    infer_points(
                         inputs=torch.from_numpy(image),
                         roi_size=(32, 32, 32),
                         predictor=point,
@@ -105,7 +116,8 @@ def main() -> None:
                     .numpy()
                 )
             else:
-                assert point is not None
+                if point is None:
+                    raise RuntimeError("Point model missing")
                 output = point(
                     torch.from_numpy(image),
                     point_coords=torch.from_numpy(old["points"]),
@@ -117,13 +129,13 @@ def main() -> None:
             args.references / f"{name}.npz",
             image=image,
             output=output,
-            real_metadata=np.asarray(json.dumps(meta)),
+            real_metadata=encode_json(meta),
         )
         retained = {
             key: value for key, value in old.items() if key not in {"metadata", "image", "output"}
         }
         retained["metadata"], retained["image_shape"] = (
-            np.asarray(json.dumps(info)),
+            encode_json(info),
             np.asarray(shape),
         )
         np.savez_compressed(path, **retained)

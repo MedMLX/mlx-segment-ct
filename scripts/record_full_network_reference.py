@@ -5,21 +5,34 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+from collections.abc import Callable
+from importlib import import_module
 from pathlib import Path
+from typing import cast
 
-import nibabel as nib
 import numpy as np
-import torch
-from monai import __version__ as monai_version
-from monai.networks.nets.vista3d import VISTA3D, vista3d132
+from _reference_env import (
+    MonaiImagePredictor,
+    TorchTensorLike,
+    default_ct_path,
+    encode_json,
+    monai_version_string,
+    nibabel_api,
+    torch_api,
+)
 
 
-def seeded_model(shapes: dict[str, list[int]], seed: int) -> VISTA3D:
+def seeded_model(shapes: dict[str, list[int]], seed: int) -> MonaiImagePredictor:
     """Load the same reproducible parameter sequence as the native graph tests."""
+    torch = torch_api()
+    vista3d132 = cast(
+        Callable[[], MonaiImagePredictor],
+        import_module("monai.networks.nets.vista3d").vista3d132,
+    )
     rng = np.random.default_rng(seed)
     model = vista3d132().eval()
     upstream = model.state_dict()
-    weights = {}
+    weights: dict[str, TorchTensorLike] = {}
     for key, shape in shapes.items():
         if key not in upstream or list(upstream[key].shape) != shape:
             raise ValueError(f"Upstream parameter contract differs: {key}")
@@ -34,20 +47,22 @@ def seeded_model(shapes: dict[str, list[int]], seed: int) -> VISTA3D:
 def main() -> None:
     """Run the upstream encoder and automatic and point heads on real CT."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--ct", type=Path, default=Path.home() / ".cache/medmlx/test-data/hcc_063_ct.nii.gz"
-    )
+    parser.add_argument("--ct", type=Path, default=default_ct_path())
     parser.add_argument("--references", type=Path, default=Path("work/real-reference"))
     args = parser.parse_args()
+    monai_version = monai_version_string()
     if monai_version != "1.6.0":
         raise RuntimeError(f"Expected MONAI 1.6.0, got {monai_version}")
+    torch = torch_api()
+    nib = nibabel_api()
     torch.set_num_threads(4)
     ct = np.asarray(nib.load(args.ct).dataobj, dtype=np.float32)
     crop = ct[100:116, 210:226, 55:87]
     if crop.shape != (16, 16, 32):
         raise ValueError(f"Unexpected CT crop shape {crop.shape}")
     image = np.clip(
-        (crop + np.float32(963.8247715525971)) / np.float32(1053.678477684517 + 963.8247715525971),
+        (crop + np.float32(963.8247715525971))
+        / np.float32(1053.678477684517 + 963.8247715525971),
         0,
         1,
     )[None, None]
@@ -58,14 +73,15 @@ def main() -> None:
         path = fixtures / f"{name}.npz"
         with np.load(path, allow_pickle=False) as archive:
             original = dict(archive)
-        info = json.loads(str(original["metadata"]))
+        info = cast(dict[str, object], json.loads(str(original["metadata"])))
         info.pop("output_parts", None)
         info.update(
             torch_version=torch.__version__,
             numpy_version=np.__version__,
             nibabel_version=nib.__version__,
         )
-        model = seeded_model(info["weight_shapes"], int(original["weight_seed"]))
+        weight_shapes = cast(dict[str, list[int]], info["weight_shapes"])
+        model = seeded_model(weight_shapes, int(original["weight_seed"]))
         with torch.no_grad():
             if kind == "point":
                 features, _ = model.image_encoder(
@@ -105,14 +121,14 @@ def main() -> None:
             args.references / f"{name}.npz",
             image=image,
             output=output,
-            real_metadata=np.asarray(json.dumps(meta)),
+            real_metadata=encode_json(meta),
         )
         retained = {
             key: value
             for key, value in original.items()
             if key not in {"metadata", "image", "output"}
         }
-        retained["metadata"] = np.asarray(json.dumps(info))
+        retained["metadata"] = encode_json(info)
         np.savez_compressed(path, **retained)
 
 

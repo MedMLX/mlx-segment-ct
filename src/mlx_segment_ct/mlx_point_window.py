@@ -182,16 +182,8 @@ class PointWindowPredictor[ArrayT: ArrayValue]:
         patch_coords: PatchCoordinates,
         prev_mask: HostArray | None,
         transpose: bool,
-        **kwargs: object,
     ) -> HostArray:
-        # These bundle inferer settings are ignored by upstream VISTA3D.forward.
         """Predict a point-conditioned window using its patch coordinates and prompts."""
-        ignored = {"sw_batch_size", "with_coord", "mode", "sw_device", "device", "overlap"}
-        unsupported = kwargs.keys() - ignored
-        if unsupported:
-            raise ValueError(
-                f"Unsupported VISTA3D point prediction settings: {sorted(unsupported)}"
-            )
         if not transpose:
             raise ValueError("Interactive inference requires transpose=True")
         points, codes = update_point_to_patch(patch_coords[0], point_coords, point_labels)
@@ -236,27 +228,24 @@ class PointWindowPredictor[ArrayT: ArrayValue]:
                 codes,
                 np.array([True]),
             )
-        self.metrics["patch_seconds"][-1] = time.perf_counter() - tick
+        self.metrics["patch_seconds"].append(time.perf_counter() - tick)
         return logits.swapaxes(0, 1)
 
     def joint_logits(
         self, image: ArrayT, points: HostArray, codes: HostArray, target: int
     ) -> tuple[HostArray, HostArray]:
         """Evaluate both decoder outputs using one native encoder invocation."""
-        assert self.joint_model is not None
+        if self.joint_model is None:
+            raise RuntimeError("Joint predictor is required for combined automatic/point logits")
         mx = self.mx
-        mx.synchronize()
-        tick = time.perf_counter()
         automatic, point = self.joint_model(
             image, mx.array(normalized_point_positions(points, tuple(image.shape[2:]))),
             mx.array(codes), target,
         )
         mx.eval(automatic, point)
-        mx.synchronize()
         host_automatic, host_point = np.array(automatic), np.array(point)
         if not np.isfinite(host_automatic).all() or not np.isfinite(host_point).all():
             raise ValueError("MLX interactive decoders returned non-finite logits")
-        self.metrics["patch_seconds"].append(time.perf_counter() - tick)
         return host_automatic, host_point
 
     def point_logits(
@@ -268,8 +257,6 @@ class PointWindowPredictor[ArrayT: ArrayValue]:
     ) -> HostArray:
         """The shared point forward, with host normalization before the FP32 cast."""
         mx = self.mx
-        mx.synchronize()
-        tick = time.perf_counter()
         logits = self.model(
             mx.array(image),
             mx.array(normalized_point_positions(points, tuple(image.shape[2:]))),
@@ -277,9 +264,7 @@ class PointWindowPredictor[ArrayT: ArrayValue]:
             target,
         )
         mx.eval(logits)
-        mx.synchronize()
         host = np.array(logits)
         if not np.isfinite(host).all():
             raise ValueError("MLX point decoder returned non-finite logits")
-        self.metrics["patch_seconds"].append(time.perf_counter() - tick)
         return host

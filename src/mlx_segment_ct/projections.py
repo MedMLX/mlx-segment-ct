@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, cast
 
 from medmlx_core.typing import MlxRuntime
 
@@ -46,6 +46,34 @@ def _dims_array(mx: MlxRuntime, rows: int) -> array:
     return mx.array([rows], dtype=mx.uint32)
 
 
+class _Kernel(Protocol):
+    def __call__(
+        self,
+        *,
+        inputs: list[array],
+        template: list[tuple[str, bool]],
+        grid: tuple[int, int, int],
+        threadgroup: tuple[int, int, int],
+        output_shapes: list[tuple[int, ...]],
+        output_dtypes: list[object],
+    ) -> tuple[array, ...]: ...
+
+
+@lru_cache(maxsize=4)
+def _project_kernel(mx: MlxRuntime) -> _Kernel:
+    """Compile and cache the 48-feature ordered projection Metal kernel per runtime."""
+    return cast(
+        _Kernel,
+        mx.fast.metal_kernel(
+            name="vista_arm_projection",
+            input_names=["X", "W", "B", "dims"],
+            output_names=["Y"],
+            source=_PROJECT,
+            header="#pragma clang fp contract(off)\n",
+        ),
+    )
+
+
 class Projections:
     """Class MLP and encoder head; the admitted encoder has at least 8192 rows.
 
@@ -57,15 +85,9 @@ class Projections:
     """
 
     def __init__(self, mx: MlxRuntime) -> None:
-        """Compile the ordered projection kernel; weights are passed per call."""
+        """Store the native runtime and reuse the cached ordered projection kernel."""
         self.mx = mx
-        self.kernel = mx.fast.metal_kernel(
-            name="vista_arm_projection",
-            input_names=["X", "W", "B", "dims"],
-            output_names=["Y"],
-            source=_PROJECT,
-            header="#pragma clang fp contract(off)\n",
-        )
+        self.kernel = _project_kernel(mx)
 
     def __call__(self, values: array, weight: array, bias: array, *, linear: bool) -> array:
         """Apply a 48-to-48 projection in float32.

@@ -119,9 +119,7 @@ def interactive_logits[ArrayT: ArrayValue](
         point_model, automatic_model=automatic_model, joint_model=joint_model,
         mx=mx, metrics=metrics,
     )
-    # transpose, mode, overlap, with_coord and sw_batch_size mirror the bundle's inferer
-    # call. The point inferer forwards them to PointWindowPredictor, which requires
-    # transpose=True and ignores the rest.
+    # PointWindowPredictor requires transpose=True to enforce the bundle's click convention.
     return point_based_window_inferer(
         image,
         roi_size,
@@ -134,10 +132,6 @@ def interactive_logits[ArrayT: ArrayValue](
         point_start=point_start,
         center_only=True,
         transpose=True,
-        mode="gaussian",
-        overlap=0.3,
-        with_coord=True,
-        sw_batch_size=1,
         mx=mx,
     )
 

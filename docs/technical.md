@@ -48,10 +48,10 @@ On the M1 Max (64 GB), the baseline was review commit `b23cc9c`. On the
 M5 Max (128 GB), the baseline in the table also included fused decoder
 upsampling and class-block stitching. The M5 rows measure the additional
 effects of the memory limit and score restoration.
-Each value is the median of six alternating fresh-process runs per variant on
-November 22, 2026, after one warm-up pair. Both Macs ran MLX 0.32.4 and NumPy
-2.5.4. Wall time includes starting Python and writing the NIfTI. Peak process
-footprint and peak MLX allocation use decimal GB.
+Each value is the median of six alternating fresh-process runs per variant,
+after one warm-up pair. Both Macs ran MLX 0.32.4 and NumPy 2.5.4. Wall time includes
+starting Python and writing the NIfTI. Peak process footprint and peak MLX
+allocation use decimal GB.
 
 | Mac | Input | Wall time (s) | Inference and stitching (s) | Peak process footprint (GB) | Peak MLX allocation (GB) |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -88,18 +88,17 @@ row-major to match the gather order. Output values are unchanged.
 | --- | ---: | ---: | --- |
 | 768 × 768 × 101 abdominal CT, bilinear resampling to 1.5 mm | 1251 ms | 685 ms | Median warm call, 6 alternating fresh-process rounds of 3 warm calls each; paired sign interval ×0.31–0.64 (97%) |
 
-Measured on an Apple M5 Max (128 GB) with MLX 0.32.4 and NumPy 2.5.4 on
-2026-11-18. Preprocessed images and `Invertd` restorations are bit-identical to
+Measured on an Apple M5 Max (128 GB) with MLX 0.32.4 and NumPy 2.5.4.
+Preprocessed images and `Invertd` restorations are bit-identical to
 the previous implementation on this CT and on a 576 × 468 × 72 abdominal MRI.
 
 ## Peak memory and score restoration
 
-The starting tree includes the preprocessing change above. Measurements used
-an Apple M1 Max (64 GB) with macOS 27.2.1, MLX 0.32.4 and NumPy 2.5.4.
-Perfkit interleaved fresh processes in six counted rounds per input after a
-warm-up round. Wall time and peak process footprint come from
-`/usr/bin/time -l`. MLX peak and inference with stitching come from the
-runner. The table shows medians and uses decimal GB.
+Measured on an Apple M1 Max (64 GB) with macOS 27.2.1, MLX 0.32.4 and NumPy
+2.5.4 using six interleaved fresh-process rounds per input after a warm-up round.
+Wall time and peak process footprint come from `/usr/bin/time -l`. MLX peak and
+inference with stitching come from the runner. The table shows medians and uses
+decimal GB.
 
 | Input and cumulative change | MLX peak (GB) | Process footprint (GB) | Wall time (s) | Inference and stitching (s) |
 | --- | ---: | ---: | ---: | ---: |
@@ -130,7 +129,7 @@ Paired wall-time ratios compare each change against the preceding variant
 | `amos_0544` | 0.940–1.065 | 0.979–1.051 | 0.956–0.998 |
 
 The MRI wall-time comparisons and the CT restoration result are inconclusive
-at perfkit's 2% minimum-effect band.
+within the 2% minimum-effect band.
 
 ### Score restoration on HCC_063
 
@@ -138,7 +137,7 @@ On the separable grid, each bucket's transverse cell indices and uniform labels
 are shared by all source planes in the bucket. Mixed cells use the existing
 ordered trilinear interpolation.
 
-Perfkit spans around all 275 calls to `ScoreRestorer.add_plane` measured a
+Timed spans around all 275 calls to `ScoreRestorer.add_plane` measured a
 median of 4.22 s with the two memory changes and 3.84 s with the restoration
 tables across six paired rounds. The 96.9% paired ratio interval was
 0.902–0.911. Active MLX peak stayed at 5.43 GB and peak process footprint

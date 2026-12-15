@@ -7,37 +7,34 @@ controlled geometry to exercise orientation and resampling with real CT pixels.
 from __future__ import annotations
 
 import argparse
-import json
 import platform
 from pathlib import Path
 
-import nibabel as nib
 import numpy as np
-import torch
-from monai import __version__ as monai_version
-from monai.transforms import (
-    Compose,
-    CropForegroundd,
-    EnsureChannelFirstd,
-    EnsureTyped,
-    LoadImaged,
-    Orientationd,
-    ScaleIntensityRangePercentiles,
-    ScaleIntensityRangePercentilesd,
-    Spacingd,
+from _reference_env import (
+    default_ct_path,
+    encode_json,
+    monai_transforms,
+    monai_version_string,
+    nibabel_api,
+    save_archive,
+    torch_api,
 )
+from numpy.typing import ArrayLike
 
 
 def main() -> None:
     """Save independent MONAI outputs outside Git and retain non-image metadata."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--ct", type=Path, default=Path.home() / ".cache/medmlx/test-data/hcc_063_ct.nii.gz"
-    )
+    parser.add_argument("--ct", type=Path, default=default_ct_path())
     parser.add_argument("--output", type=Path, default=Path("work/real-reference"))
     args = parser.parse_args()
+    monai_version = monai_version_string()
     if monai_version != "1.6.0":
         raise RuntimeError(f"Expected MONAI 1.6.0, got {monai_version}")
+    torch = torch_api()
+    nib = nibabel_api()
+    mt = monai_transforms()
     torch.set_num_threads(4)
     source = nib.load(args.ct)
     ct = np.asarray(source.dataobj, dtype=np.float32)
@@ -46,21 +43,19 @@ def main() -> None:
     )
     with np.load(old_path, allow_pickle=False) as archive:
         original = dict(archive)
-    arrays: dict[str, np.ndarray] = {}
-    arrays["real_metadata"] = np.asarray(
-        json.dumps(
-            {
-                "source": "HCC-TACE-Seg HCC_063 contrast CT",
-                "bundle_revision": "f9f5f51b589e5dc9c23c453cf5138398e4084056",
-                "reference_backend": f"{platform.system().lower()}-{platform.machine()}-cpu",
-                "monai_version": monai_version,
-                "torch_version": torch.__version__,
-                "numpy_version": np.__version__,
-                "nibabel_version": nib.__version__,
-            }
-        )
+    arrays: dict[str, ArrayLike] = {}
+    arrays["real_metadata"] = encode_json(
+        {
+            "source": "HCC-TACE-Seg HCC_063 contrast CT",
+            "bundle_revision": "f9f5f51b589e5dc9c23c453cf5138398e4084056",
+            "reference_backend": f"{platform.system().lower()}-{platform.machine()}-cpu",
+            "monai_version": monai_version,
+            "torch_version": torch.__version__,
+            "numpy_version": np.__version__,
+            "nibabel_version": nib.__version__,
+        }
     )
-    scaling = ScaleIntensityRangePercentiles(lower=1, upper=99, b_min=0, b_max=1, clip=True)
+    scaling = mt.ScaleIntensityRangePercentiles(lower=1, upper=99, b_min=0, b_max=1, clip=True)
     crops = {
         "normal": ct[120:129, 230:238, 30:37][None],
         "integers": ct[120:126, 230:235, 30:34][None],
@@ -77,21 +72,21 @@ def main() -> None:
         if name == "large":
             arrays[f"percentile::{name}::shape"] = np.asarray(image.shape)
 
-    transforms = Compose(
+    transforms = mt.Compose(
         [
-            LoadImaged(keys="image", image_only=True),
-            EnsureChannelFirstd(keys="image"),
-            EnsureTyped(keys="image", device="cpu", track_meta=True),
-            Spacingd(keys="image", pixdim=(1.5, 1.5, 1.5), mode="bilinear"),
-            CropForegroundd(keys="image", source_key="image", allow_smaller=True, margin=10),
-            ScaleIntensityRangePercentilesd(
+            mt.LoadImaged(keys="image", image_only=True),
+            mt.EnsureChannelFirstd(keys="image"),
+            mt.EnsureTyped(keys="image", device="cpu", track_meta=True),
+            mt.Spacingd(keys="image", pixdim=(1.5, 1.5, 1.5), mode="bilinear"),
+            mt.CropForegroundd(keys="image", source_key="image", allow_smaller=True, margin=10),
+            mt.ScaleIntensityRangePercentilesd(
                 keys="image", lower=1, upper=99, b_min=0, b_max=1, clip=True
             ),
-            Orientationd(keys="image", axcodes="RAS"),
+            mt.Orientationd(keys="image", axcodes="RAS"),
         ]
     )
     args.output.mkdir(parents=True, exist_ok=True)
-    geometries = {
+    geometries: dict[str, tuple[tuple[int, int, int], object]] = {
         "lps": (
             (40, 44, 20),
             [[-0.8, 0, 0, 120.5], [0, -0.8, 0, 110.25], [0, 0, 1.25, -200], [0, 0, 0, 1]],
@@ -128,13 +123,13 @@ def main() -> None:
         if name == "large":
             arrays["large::shape"] = np.asarray(result.shape)
         path.unlink()
-    np.savez_compressed(args.output / "medmlx_ctmr.npz", **arrays)
-    metadata = {
+    save_archive(args.output / "medmlx_ctmr.npz", arrays)
+    metadata: dict[str, ArrayLike] = {
         k: v
         for k, v in original.items()
         if k == "metadata" or k.startswith(("everything::", "request::"))
     }
-    np.savez_compressed(old_path, **metadata)
+    save_archive(old_path, metadata)
 
 
 if __name__ == "__main__":

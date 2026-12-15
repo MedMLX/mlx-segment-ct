@@ -5,19 +5,29 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+from collections.abc import Callable
+from importlib import import_module
 from pathlib import Path
+from typing import cast
 
-import nibabel as nib
 import numpy as np
 import scipy
-import skimage
 import torch
-from monai import __version__ as monai_version
-from monai.apps.vista3d.inferer import point_based_window_inferer
-from monai.apps.vista3d.transforms import VistaPostTransformd
-from monai.data.utils import compute_importance_map
-from monai.inferers.utils import sliding_window_inference
+from _reference_env import (
+    MonaiImagePredictor,
+    TorchTensorLike,
+    default_ct_path,
+    encode_json,
+    monai_version_string,
+    nibabel_api,
+    point_inferer_fn,
+    save_archive,
+    skimage_version_string,
+    torch_api,
+    vista_transforms,
+)
 from monai.networks.nets.vista3d import VISTA3D
+from numpy.typing import ArrayLike, NDArray
 from record_full_network_reference import seeded_model
 from record_interactive_reference import Encoder
 
@@ -38,14 +48,19 @@ class PointHead(torch.nn.Module):
         codes: torch.Tensor,
         class_vector: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        positions = ((points + 0.5) / torch.tensor(image.shape[2:], dtype=points.dtype)).float()
-        target = 132 if class_vector is None else int(class_vector.item())
-        return (
-            image * self.scale
+        torch_rt = torch_api()
+        positions = (
+            (cast(TorchTensorLike, points) + 0.5)
+            / torch_rt.tensor(tuple(image.shape[2:]), dtype=points.dtype)
+        ).float()
+        target = 132 if class_vector is None else int(cast(TorchTensorLike, class_vector).item())
+        return cast(
+            torch.Tensor,
+            cast(TorchTensorLike, image) * self.scale
             + self.bias
             + positions.sum() * 0.125
-            + codes.float().sum() * 0.03125
-            + target * 0.00390625
+            + cast(TorchTensorLike, codes).float().sum() * 0.03125
+            + target * 0.00390625,
         )
 
 
@@ -55,28 +70,29 @@ class AutomaticRecorder:
     def __init__(
         self,
         roi: tuple[int, ...],
-        weight: torch.Tensor,
+        weight: TorchTensorLike,
         padded: tuple[int, ...],
-        model: VISTA3D | None,
-        classes: np.ndarray,
-        scale: torch.Tensor,
-        bias: torch.Tensor,
+        model: MonaiImagePredictor | None,
+        classes: NDArray[np.int64],
+        scale: TorchTensorLike,
+        bias: TorchTensorLike,
     ) -> None:
         self.roi, self.weight, self.model = roi, weight, model
         self.classes, self.scale, self.bias = classes, scale, bias
         self.counts = np.zeros(padded, dtype=np.float32)
         self.coordinates: list[list[int]] = []
 
-    def __call__(self, patch: torch.Tensor, coords: list[list[slice]]) -> torch.Tensor:
+    def __call__(self, patch: TorchTensorLike, coords: list[list[slice]]) -> TorchTensorLike:
+        torch_rt = torch_api()
         slices = tuple(coords[0][2:])
         self.coordinates.append([s.start for s in slices])
         self.counts[slices] += self.weight.numpy()
         if self.model is not None:
             return self.model(
-                patch, class_vector=torch.from_numpy(self.classes)[:, None], transpose=True
+                patch, class_vector=torch_rt.from_numpy(self.classes)[:, None], transpose=True
             )
-        x, y, z = torch.meshgrid(
-            *(torch.arange(v, dtype=torch.float32) for v in self.roi), indexing="ij"
+        x, y, z = torch_rt.meshgrid(
+            *(torch_rt.arange(v, dtype=torch_rt.float32) for v in self.roi), indexing="ij"
         )
         ramp = x * 0.125 + y * 0.0625 + z * 0.03125
         return patch * self.scale + self.bias + ramp[None, None]
@@ -85,14 +101,25 @@ class AutomaticRecorder:
 def main() -> None:
     """Regenerate automatic and point window fixtures."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--ct", type=Path, default=Path.home() / ".cache/medmlx/test-data/hcc_063_ct.nii.gz"
-    )
+    parser.add_argument("--ct", type=Path, default=default_ct_path())
     parser.add_argument("--references", type=Path, default=Path("work/real-reference"))
     args = parser.parse_args()
+    monai_version = monai_version_string()
     if monai_version != "1.6.0":
         raise RuntimeError(f"Expected MONAI 1.6.0, got {monai_version}")
-    torch.set_num_threads(4)
+    torch_rt = torch_api()
+    nib = nibabel_api()
+    vt = vista_transforms()
+    infer_points = point_inferer_fn()
+    compute_importance_map = cast(
+        Callable[..., TorchTensorLike],
+        import_module("monai.data.utils").compute_importance_map,
+    )
+    sliding_window_inference = cast(
+        Callable[..., TorchTensorLike],
+        import_module("monai.inferers.utils").sliding_window_inference,
+    )
+    torch_rt.set_num_threads(4)
     ct = np.asarray(nib.load(args.ct).dataobj, dtype=np.float32)
     fixtures = Path(__file__).resolve().parents[1] / "tests/fixtures/darwin-arm64-cpu"
     args.references.mkdir(parents=True, exist_ok=True)
@@ -101,12 +128,13 @@ def main() -> None:
         "bundle_revision": "f9f5f51b589e5dc9c23c453cf5138398e4084056",
         "reference_backend": f"{platform.system().lower()}-{platform.machine()}-cpu",
         "monai_version": monai_version,
-        "torch_version": torch.__version__,
+        "torch_version": torch_rt.__version__,
         "numpy_version": np.__version__,
         "nibabel_version": nib.__version__,
         "scipy_version": scipy.__version__,
-        "scikit_image_version": skimage.__version__,
+        "scikit_image_version": skimage_version_string(),
     }
+    post_tf = vt.VistaPostTransformd(keys="pred")
     for name in (
         "window_constant",
         "window_padded",
@@ -120,13 +148,13 @@ def main() -> None:
         path = fixtures / f"{name}.npz"
         with np.load(path, allow_pickle=False) as archive:
             original = dict(archive)
-        info = json.loads(str(original["metadata"]))
+        info = cast(dict[str, object], json.loads(str(original["metadata"])))
         full_network = name.startswith("full_")
         info.update(
             reference="MONAI 1.6.0 VISTA3D"
             if full_network
             else "MONAI 1.6.0 with deterministic model boundary",
-            torch_version=torch.__version__,
+            torch_version=torch_rt.__version__,
             numpy_version=np.__version__,
             nibabel_version=nib.__version__,
         )
@@ -145,19 +173,24 @@ def main() -> None:
             0,
             1,
         )[None, None]
-        arrays = {"image": image, "real_metadata": np.asarray(json.dumps(metadata))}
-        retained = {"metadata": np.asarray(json.dumps(info)), "image_shape": np.asarray(shape)}
+        arrays: dict[str, ArrayLike] = {"image": image, "real_metadata": encode_json(metadata)}
+        retained: dict[str, ArrayLike] = {
+            "metadata": encode_json(info),
+            "image_shape": np.asarray(shape),
+        }
         roi = tuple(original["roi"].tolist())
-        model = None
+        model: MonaiImagePredictor | None = None
         if full_network:
             retained["weight_seed"] = original["weight_seed"]
-            model = seeded_model(info["weight_shapes"], int(original["weight_seed"]))
+            model = seeded_model(
+                cast(dict[str, list[int]], info["weight_shapes"]), int(original["weight_seed"])
+            )
         if name in {"window_constant", "window_padded", "window_gaussian", "full_window_constant"}:
             for key in ("roi", "mode", "network_seed", "class_ids"):
                 retained[key] = original[key]
             rng = np.random.default_rng(int(original["network_seed"]))
-            scale = torch.from_numpy(rng.standard_normal((1, 3, 1, 1, 1), dtype=np.float32))
-            bias = torch.from_numpy(rng.standard_normal((1, 3, 1, 1, 1), dtype=np.float32))
+            scale = torch_rt.from_numpy(rng.standard_normal((1, 3, 1, 1, 1), dtype=np.float32))
+            bias = torch_rt.from_numpy(rng.standard_normal((1, 3, 1, 1, 1), dtype=np.float32))
             mode = str(original["mode"])
             weight = compute_importance_map(roi, mode=mode).float()
             padded = tuple(max(a, b) for a, b in zip(spatial, roi, strict=True))
@@ -170,9 +203,9 @@ def main() -> None:
                 roi, weight, padded, model, original["class_ids"], scale, bias
             )
 
-            with torch.no_grad():
+            with torch_rt.no_grad():
                 planes = sliding_window_inference(
-                    torch.from_numpy(padded_image),
+                    torch_rt.from_numpy(padded_image),
                     roi,
                     1,
                     predictor,
@@ -183,8 +216,11 @@ def main() -> None:
                 )
             crop_slices = tuple(slice(a, a + n) for (a, _), n in zip(pad, spatial, strict=True))
             logits = planes[(slice(None), slice(None), *crop_slices)]
-            result = VistaPostTransformd(keys="pred")(
-                {"pred": logits[0].clone(), "label_prompt": torch.from_numpy(original["class_ids"])}
+            result = post_tf(
+                {
+                    "pred": logits[0].clone(),
+                    "label_prompt": torch_rt.from_numpy(original["class_ids"]),
+                }
             )["pred"]
             arrays.update(
                 weight=weight.numpy(),
@@ -208,26 +244,29 @@ def main() -> None:
             )
             retained.update({key: original[key] for key in keys})
             if model is None:
-                model = VISTA3D(
-                    Encoder(), torch.nn.Identity(), PointHead(int(original["network_seed"]))
-                ).eval()
-            with torch.no_grad():
-                output = point_based_window_inferer(
-                    inputs=torch.from_numpy(image),
+                model = cast(
+                    MonaiImagePredictor,
+                    VISTA3D(
+                        Encoder(), torch.nn.Identity(), PointHead(int(original["network_seed"]))
+                    ).eval(),
+                )
+            with torch_rt.no_grad():
+                output = infer_points(
+                    inputs=torch_rt.from_numpy(image),
                     roi_size=roi,
                     predictor=model,
-                    point_coords=torch.from_numpy(original["points"]),
-                    point_labels=torch.from_numpy(original["codes"]),
-                    prompt_class=torch.from_numpy(original["prompt"])[None],
-                    prev_mask=torch.from_numpy(original["previous"]),
+                    point_coords=torch_rt.from_numpy(original["points"]),
+                    point_labels=torch_rt.from_numpy(original["codes"]),
+                    prompt_class=torch_rt.from_numpy(original["prompt"])[None],
+                    prev_mask=torch_rt.from_numpy(original["previous"]),
                     point_start=int(original["point_start"]),
                     center_only=bool(original["center_only"]),
                     margin=int(original["margin"]),
                     transpose=True,
                 )
             arrays["output"] = output.as_tensor().numpy()
-        np.savez_compressed(args.references / f"{name}.npz", **arrays)
-        np.savez_compressed(path, **retained)
+        save_archive(args.references / f"{name}.npz", arrays)
+        save_archive(path, retained)
 
 
 if __name__ == "__main__":

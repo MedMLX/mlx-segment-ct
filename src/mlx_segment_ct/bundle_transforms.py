@@ -153,6 +153,7 @@ class Preprocessed:
             theta=None if plan is None else plan.theta,
             to_preprocessed=to_preprocessed @ start,
             axis_indices=plan.axis_indices() if plan is not None and plan.separable else None,
+            resample_plan=plan,
         )
 
 
@@ -173,6 +174,7 @@ class RestorationGrid:
     to_preprocessed: DoubleArray  # resampled index -> preprocessed index
     # Resampled (iz, iy, ix) per source d, h, w index when each depends on one axis.
     axis_indices: tuple[HostArray, HostArray, HostArray] | None = None
+    resample_plan: ResamplePlan | None = None
 
     def coordinates(
         self, d: IntArray, h: IntArray, w: IntArray
@@ -190,8 +192,13 @@ class RestorationGrid:
         elif self.theta is None:
             resampled = (d.astype(np.float64), h.astype(np.float64), w.astype(np.float64))
         else:
-            plan = ResamplePlan(
-                self.theta, self.affine, self.resampled_shape, self.source_shape, "unfused-paired"
+            plan = (
+                self.resample_plan
+                if self.resample_plan is not None
+                else ResamplePlan(
+                    self.theta, self.affine, self.resampled_shape, self.source_shape,
+                    "unfused-paired",
+                )
             )
             resampled = plan.source_indices(d, h, w)
         m = self.to_preprocessed
@@ -325,11 +332,12 @@ def monai_percentile(values: HostArray, q: int) -> np.float32:
         raise ValueError("monai_percentile requires a non-empty array")
     if flat.size > NUMPY_PERCENTILE_VOXELS:
         return np.float32(np.percentile(flat, q))
-    ordered = np.sort(flat)
-    if np.isnan(ordered[-1]):
+    if np.isnan(flat).any():
         return np.float32(np.nan)
-    rank = float(np.float32(q / 100.0)) * (ordered.size - 1)
+    rank = float(np.float32(q / 100.0)) * (flat.size - 1)
     below, above = int(rank), math.ceil(rank)
+    kth = below if below == above else (below, above)
+    ordered = np.partition(flat, kth)
     weight = np.float32(rank - below)
     start, end = np.float32(ordered[below]), np.float32(ordered[above])
     delta = np.float32(end - start)

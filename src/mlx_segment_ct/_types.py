@@ -152,7 +152,6 @@ class Details(TypedDict, total=False):
     source_revision: str
     mlx_peak_memory_bytes: int | None
     elapsed_seconds: float
-    warning: str
 
 
 class PublishedDetails(TypedDict, total=False):
@@ -193,7 +192,6 @@ class PublishedDetails(TypedDict, total=False):
     source_revision: Required[str]
     mlx_peak_memory_bytes: Required[int | None]
     elapsed_seconds: Required[float]
-    warning: Required[str]
 
 
 class Outputs(TypedDict):

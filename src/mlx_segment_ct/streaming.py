@@ -165,9 +165,17 @@ class _StripScores:
         ]
         self.last_z = starts[2][-1]
         self.tiles: dict[tuple[int, int], HostArray] = {}
+        self._mappings: dict[tuple[int, int], mmap] = {}
         self.live_bytes = 0
         self.peak_bytes = 0
         self.invalid = False
+
+    def close(self) -> None:
+        """Release any unconsumed strip views and close their anonymous mappings."""
+        self.tiles.clear()
+        for mapping in self._mappings.values():
+            mapping.close()
+        self._mappings.clear()
 
     def add(self, spatial: tuple[slice, ...], classes: slice, prediction: HostArray) -> None:
         """Accumulate a projected class block, then release any newly completed slabs."""
@@ -189,9 +197,11 @@ class _StripScores:
                     shape = (
                         hi - lo, self.channels, region.stop - region.start, self.transverse.shape[1]
                     )
-                    # Anonymous pages start at zero and return to the OS when
-                    # the final view dies, even for differently sized slabs.
-                    tile = np.ndarray(shape, dtype=np.float32, buffer=mmap(-1, 4 * prod(shape)))
+                    # Anonymous pages start at zero and return to the OS once
+                    # the final view dies and the mapping is closed.
+                    mapping = mmap(-1, 4 * prod(shape))
+                    tile = np.ndarray(shape, dtype=np.float32, buffer=mapping)
+                    self._mappings[key] = mapping
                     self.tiles[key] = tile
                     self.live_bytes += tile.nbytes
                     self.peak_bytes = max(self.peak_bytes, self.live_bytes)
@@ -201,7 +211,10 @@ class _StripScores:
                     self.finish(lo, tile, region, consume)
                     self.live_bytes -= tile.nbytes
                     del self.tiles[key]
-                del tile
+                    del tile
+                    self._mappings.pop(key).close()
+                else:
+                    del tile
 
     def finish(
         self, start: int, tile: HostArray, region: slice, consume: Callable[[int, HostArray], None]
@@ -212,6 +225,59 @@ class _StripScores:
             scores /= count.astype(np.float32)
             self.invalid |= not np.isfinite(scores).all()
             consume(plane, scores)
+
+
+def _record_ring_metrics(
+    metrics: Metrics | RollingMetricsBuilder | None,
+    *,
+    padded: tuple[int, ...],
+    padding: list[int],
+    depth: int,
+    accumulator_bytes: int,
+    counts: HostArray | array | None,
+    coverage: list[HostArray],
+    transverse_coverage: HostArray,
+    labels: HostArray | None,
+) -> None:
+    if metrics is None:
+        return
+    metrics.update(
+        padded_shape=list(padded),
+        padding=padding,
+        streaming_axis=0,
+        ring_depth=depth,
+        predicted_accumulator_bytes=accumulator_bytes,
+        count_buffer_bytes=(
+            counts.nbytes
+            if counts is not None
+            else transverse_coverage.nbytes + sum(axis.nbytes for axis in coverage)
+        ),
+        label_buffer_bytes=0 if labels is None else labels.nbytes,
+        accumulator_dtype="float32",
+    )
+
+
+def _iter_validated_blocks[ArrayT: ArrayValue](
+    output: ArrayT | Iterator[ArrayT], roi: tuple[int, ...], channels: int
+) -> Iterator[tuple[slice, ArrayT]]:
+    blocks = output if isinstance(output, Iterator) else iter((output,))
+    channel = 0
+    for prediction in blocks:
+        shape = tuple(prediction.shape)
+        if (
+            len(shape) != 5
+            or shape[0] != 1
+            or shape[2:] != roi
+            or not 0 < shape[1] <= channels - channel
+        ):
+            raise ValueError(
+                "NV patch output does not match its admitted channel/spatial shape"
+            )
+        end_channel = channel + shape[1]
+        yield slice(channel, end_channel), prediction
+        channel = end_channel
+    if channel != channels:
+        raise ValueError("NV patch output does not match its admitted channel/spatial shape")
 
 
 def uses_metal_slab(
@@ -253,22 +319,17 @@ def _stream_scores_metal(
     depth, channels = roi[0], len(class_ids)
     scores_mx = mx.zeros((depth, channels, *padded[1:]), dtype=mx.float32)
     counts_mx = mx.zeros((depth, *padded[1:]), dtype=mx.float32) if weights is not None else None
-    if metrics is not None:
-        metrics.update(
-            padded_shape=list(padded),
-            padding=padding,
-            streaming_axis=0,
-            ring_depth=depth,
-            predicted_accumulator_bytes=scores_mx.nbytes,
-            count_buffer_bytes=(
-                counts_mx.nbytes
-                if counts_mx is not None
-                else transverse_coverage.nbytes + sum(axis.nbytes for axis in coverage)
-            ),
-            label_buffer_bytes=labels.nbytes,
-            accumulator_dtype="float32",
-        )
-    device_raw = mx.array(raw)
+    _record_ring_metrics(
+        metrics,
+        padded=padded,
+        padding=padding,
+        depth=depth,
+        accumulator_bytes=scores_mx.nbytes,
+        counts=counts_mx,
+        coverage=coverage,
+        transverse_coverage=transverse_coverage,
+        labels=labels,
+    )
     weights_mx = None if weights is None else mx.array(weights, dtype=mx.float32)
     class_ids_mx = mx.array(np.array(class_ids, dtype=np.uint16), dtype=mx.uint16)
     cov0_mx = (
@@ -283,7 +344,7 @@ def _stream_scores_metal(
     )
     any_invalid_mx = mx.array(False)
     zero_scalar = mx.array(0.0, dtype=mx.float32)
-    mx.eval(scores_mx, device_raw, class_ids_mx, zero_scalar)
+    mx.eval(scores_mx, class_ids_mx, zero_scalar)
     queued: deque[Future[None]] = deque()
 
     def drain() -> None:
@@ -299,23 +360,8 @@ def _stream_scores_metal(
             for index, (origin, patches) in enumerate(groups):
                 for spatial in patches:
                     coords = [slice(0, 1), slice(None), *spatial]
-                    output = predictor(device_raw[tuple(coords)], [coords])
-                    blocks = output if isinstance(output, Iterator) else iter((output,))
-                    del output
-                    channel = 0
-                    for prediction in blocks:
-                        shape = tuple(prediction.shape)
-                        if (
-                            len(shape) != 5
-                            or shape[0] != 1
-                            or shape[2:] != roi
-                            or not 0 < shape[1] <= channels - channel
-                        ):
-                            raise ValueError(
-                                "NV patch output does not match its admitted channel/spatial shape"
-                            )
-                        end_channel = channel + shape[1]
-                        classes = slice(channel, end_channel)
+                    output = predictor(mx.array(raw[tuple(coords)]), [coords])
+                    for classes, prediction in _iter_validated_blocks(output, roi, channels):
                         block = prediction[0]
                         if weights_mx is not None:
                             block = block * weights_mx
@@ -332,12 +378,8 @@ def _stream_scores_metal(
                                 counts_mx = cast("IndexedUpdates", counts_mx.at)[
                                     (target, *spatial[1:])
                                 ].add(weights_mx[source])
-                        channel = end_channel
                         del prediction, block, tr
-                    if channel != channels:
-                        raise ValueError(
-                            "NV patch output does not match its admitted channel/spatial shape"
-                        )
+                    del output
                     if counts_mx is not None:
                         mx.async_eval(scores_mx, counts_mx)
                     else:
@@ -347,7 +389,8 @@ def _stream_scores_metal(
                     lo = origin + cast("int", src_rel.start)
                     hi = origin + cast("int", src_rel.stop)
                     if counts_mx is None:
-                        assert cov0_mx is not None and trans_mx is not None
+                        if cov0_mx is None or trans_mx is None:
+                            raise RuntimeError("Coverage arrays missing for unweighted Metal ring")
                         count_slab = mx.minimum(
                             cov0_mx[lo:hi, None, None] * trans_mx[None, :, :], 2**24
                         ).astype(mx.float32)
@@ -419,7 +462,8 @@ def rolling_logits[ArrayT: ArrayValue](
         mx=mx,
         reduce_labels=True,
     )
-    assert labels is not None
+    if labels is None:
+        raise RuntimeError("Reduced rolling inference returned no label array")
     return labels
 
 
@@ -504,14 +548,13 @@ def stream_scores[ArrayT: ArrayValue](
     ]
     labels = np.empty(padded, dtype=label_dtype(class_ids)) if reduce_labels else None
     slab_bytes = depth * channels * padded[1] * padded[2] * 4
-    if uses_metal_slab(
+    if labels is not None and uses_metal_slab(
         mx,
         slab_bytes,
         reduce_labels=reduce_labels,
         has_finalized=finalized is not None,
         has_strips=bool(score_strips),
     ):
-        assert labels is not None
         _stream_scores_metal(
             raw,
             cast("CoordinatePredictor[array]", predictor),
@@ -540,21 +583,17 @@ def stream_scores[ArrayT: ArrayValue](
         _StripScores(starts, roi, channels, coverage[0], transverse_coverage, score_strips)
         if score_strips else None
     )
-    if metrics is not None:
-        metrics.update(
-            padded_shape=list(padded),
-            padding=padding,
-            streaming_axis=0,
-            ring_depth=depth,
-            predicted_accumulator_bytes=0 if scores is None else scores.nbytes,
-            count_buffer_bytes=(
-                counts.nbytes
-                if counts is not None
-                else transverse_coverage.nbytes + sum(axis.nbytes for axis in coverage)
-            ),
-            label_buffer_bytes=0 if labels is None else labels.nbytes,
-            accumulator_dtype="float32",
-        )
+    _record_ring_metrics(
+        metrics,
+        padded=padded,
+        padding=padding,
+        depth=depth,
+        accumulator_bytes=0 if scores is None else scores.nbytes,
+        counts=counts,
+        coverage=coverage,
+        transverse_coverage=transverse_coverage,
+        labels=labels,
+    )
 
     def accumulate(
         origin: int, spatial: tuple[slice, ...], classes: slice, prediction: HostArray
@@ -563,7 +602,8 @@ def stream_scores[ArrayT: ArrayValue](
         if strips is not None:
             strips.add(spatial, classes, prediction)
             return
-        assert scores is not None
+        if scores is None:
+            raise RuntimeError("Score accumulator missing when strip restoration is inactive")
         if weights is not None:
             # MONAI weights in the predictor dtype before FP32 accumulation.
             prediction = np.array(prediction)
@@ -579,7 +619,8 @@ def stream_scores[ArrayT: ArrayValue](
     def finish(origin: int, end: int) -> None:
         """Finalize completed score planes and track invalid values."""
         nonlocal invalid
-        assert scores is not None
+        if scores is None:
+            raise RuntimeError("Score accumulator missing during plane finalization")
         for plane in range(origin, end):
             slot = plane % depth
             if counts is None:
@@ -624,45 +665,32 @@ def stream_scores[ArrayT: ArrayValue](
             queued.popleft().result()
 
     with ThreadPoolExecutor(max_workers=1) as host, ThreadPoolExecutor(max_workers=1) as reduction:
-        for index, (origin, patches) in enumerate(groups):
-            for spatial in patches:
-                coords = [slice(0, 1), slice(None), *spatial]
-                output = predictor(mx.array(raw[tuple(coords)]), [coords])
-                blocks = output if isinstance(output, Iterator) else iter((output,))
-                del output
-                channel = 0
-                for prediction in blocks:
-                    shape = tuple(prediction.shape)
-                    if (
-                        len(shape) != 5
-                        or shape[0] != 1
-                        or shape[2:] != roi
-                        or not 0 < shape[1] <= channels - channel
-                    ):
-                        raise ValueError(
-                            "NV patch output does not match its admitted channel/spatial shape"
-                        )
-                    end_channel = channel + shape[1]
-                    mx.eval(prediction)
-                    # The queued read-only view owns the evaluated buffer until accumulation.
-                    values = np.asarray(memoryview(cast("Buffer", prediction)))
-                    # Two partial blocks may overlap stitching. Keep only one
-                    # queued result when the predictor emits a full window.
-                    queue_limit = 2 if shape[1] < channels and strips is None else 1
-                    while len(queued) >= queue_limit:
-                        queued.popleft().result()
-                    classes = slice(channel, end_channel)
-                    queued.append(host.submit(accumulate, origin, spatial, classes, values))
-                    channel = end_channel
-                    del values, prediction
-                if channel != channels:
-                    raise ValueError(
-                        "NV patch output does not match its admitted channel/spatial shape"
-                    )
-            end = groups[index + 1][0] if index + 1 < len(groups) else padded[0]
-            if strips is None:
-                queued.append(host.submit(finish, origin, end))
-        drain()
+        try:
+            for index, (origin, patches) in enumerate(groups):
+                for spatial in patches:
+                    coords = [slice(0, 1), slice(None), *spatial]
+                    output = predictor(mx.array(raw[tuple(coords)]), [coords])
+                    for classes, prediction in _iter_validated_blocks(output, roi, channels):
+                        block_channels = classes.stop - classes.start
+                        mx.eval(prediction)
+                        # The queued read-only view owns the evaluated buffer until accumulation.
+                        values = np.asarray(memoryview(cast("Buffer", prediction)))
+                        # Two partial blocks may overlap stitching. Keep only one
+                        # queued result when the predictor emits a full window.
+                        queue_limit = 2 if block_channels < channels and strips is None else 1
+                        while len(queued) >= queue_limit:
+                            queued.popleft().result()
+                        queued.append(host.submit(accumulate, origin, spatial, classes, values))
+                        del values, prediction
+                    del output
+                end = groups[index + 1][0] if index + 1 < len(groups) else padded[0]
+                if strips is None:
+                    queued.append(host.submit(finish, origin, end))
+            drain()
+        finally:
+            drain()
+            if strips is not None:
+                strips.close()
     if strips is not None:
         invalid |= strips.invalid
         if metrics is not None:

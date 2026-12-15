@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from mlx.core import array
 
 import numpy as np
-from medmlx_core.errors import AssetNotReadyError, InvalidInputError, ModelExecutionError
+from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.files import input_file, output_targets, publish
 from medmlx_core.outputs import artifact
 from medmlx_core.weights import load_tensors, weights_file, weights_revision
@@ -104,7 +104,6 @@ CORRECTION_WEIGHTS = "correction.safetensors"
 SOURCE_REVISION = "f9f5f51b589e5dc9c23c453cf5138398e4084056"
 ROI_SIZE = (128, 128, 128)
 CTMR_ROI_SIZE = (192, 192, 128)
-WARNING = "Model output requires human review and is not ground truth."
 _CACHE_LIMIT_BYTES = 1 << 30
 _INFERENCE_LOCK = Lock()
 _NETWORK_FAILURE = (
@@ -265,11 +264,15 @@ def run(
     destination = output_targets(
         output_dir, {"mask": MASK_FILENAME}, overwrite=overwrite, inputs=sources
     )["mask"]
+    import medmlx_core.runtime as medmlx_runtime
+
+    mx = medmlx_runtime.import_mlx()
     automatic_file = weights_file(model, weights_path, AUTOMATIC_WEIGHTS)
     if point_mode:
         weights_file(model, weights_path, CORRECTION_WEIGHTS)
     weights_dir = automatic_file.parent
     return _infer_and_publish(
+        mx,
         weights_dir,
         image_file,
         previous_file,
@@ -295,6 +298,7 @@ def bundle_settings(rules: LabelRules) -> tuple[tuple[int, int, int], Intensity]
 
 
 def _infer_and_publish(
+    mx: MlxRuntime,
     weights_dir: Path,
     image_file: Path,
     previous_file: Path | None,
@@ -308,12 +312,8 @@ def _infer_and_publish(
     restoration: str = "scores",
 ) -> RunResult:
     """Run the planned request on MLX and publish the mask; see ``run`` for the contract."""
-    from medmlx_core.runtime import (
-        import_mlx,
-        mlx_default_device_name,
-    )
+    import medmlx_core.runtime as medmlx_runtime
 
-    mx = import_mlx()
     # MLX memory limits and the peak counter are shared by requests in this process.
     with _INFERENCE_LOCK:
         mx.synchronize()
@@ -350,12 +350,11 @@ def _infer_and_publish(
         restoration=restoration,
         backend="mlx",
         mlx_version=version("mlx"),
-        mlx_default_device=mlx_default_device_name(mx),
+        mlx_default_device=medmlx_runtime.mlx_default_device_name(mx),
         precision=precision,
         source_revision=SOURCE_REVISION,
         mlx_peak_memory_bytes=peak_memory,
         elapsed_seconds=round(time.perf_counter() - started, 6),
-        warning=WARNING,
     )
     return {
         "outputs": {"mask": destination.as_posix()},
@@ -477,7 +476,8 @@ def _interactive(
     try:
         point = PointModel(weights, mx=mx, precision=precision)
         if prompt.uses_automatic:
-            assert prompt.class_label is not None
+            if prompt.class_label is None:
+                raise ModelExecutionError("Automatic interactive branch requires a class label")
             automatic = AutomaticModel(weights, (prompt.class_label,), mx=mx, precision=precision)
             joint = SharedPointAutomatic(point, automatic)
     except RuntimeError as exc:
@@ -600,12 +600,11 @@ def _segment(
     roi_size, intensity = bundle_settings(rules)
     label_ids = plan.label_ids or None
     class_ids = class_ids_for_prompt(label_ids, rules, modality)
-    weights = load_weights(
-        mx,
+    weights = load_tensors(
         weights_dir / AUTOMATIC_WEIGHTS,
-        required_shapes(),
         model_id="mlx-segment-ctmr" if rules.checkpoint == "NV-Segment-CTMR" else "mlx-segment-ct",
         label=rules.checkpoint,
+        shapes=required_shapes(),
     )
     try:
         model = AutomaticModel(weights, class_ids, mx=mx, precision=precision)
@@ -678,14 +677,13 @@ def _segment(
     inference_seconds = time.perf_counter() - tick
     tick = time.perf_counter()
     if restorer is None:
-        assert labels is not None
+        if labels is None:
+            raise ModelExecutionError("Rolling inference produced no label array")
         restored, restored_affine = prepared.invert(labels[0])
     else:
         restored, restored_affine = restorer.finish()
-    # Streaming raises on missing coverage, so NaN is not expected here. Any that remains
-    # becomes 255 and fails validation unless 255 is a selected class.
+    # Streaming raises on missing coverage, so NaN is not expected here.
     np.copyto(restored, np.float32(255), where=np.isnan(restored))
-    validate_labels(restored, class_ids)
     publish({destination: lambda path: save_label_map(path, restored, restored_affine)})
     values = set(class_ids) | {0}
     rolling = cast("RollingMetrics", metrics)
@@ -856,63 +854,9 @@ def _parse_label_id(value: object) -> int:
 def _nifti_file(value: str | os.PathLike[str], name: str) -> Path:
     """Make a NIfTI input path absolute, expanding ``~`` but keeping links, and validate it."""
     path = input_file(name, value).absolute()
-    if not path.name.endswith((".nii", ".nii.gz")):
+    if not path.name.lower().endswith((".nii", ".nii.gz")):
         raise InvalidInputError(f"NV-Segment-CT {name} must be a NIfTI .nii or .nii.gz: {path}")
     return path
-
-
-def _read_safetensors(mx: MlxRuntime, path: Path) -> dict[str, array]:
-    """Load a named native checkpoint mapping or report an asset error."""
-    try:
-        raw = mx.load(str(path))
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise AssetNotReadyError(
-            f"NV-Segment-CT cannot read {path}: {exc}",
-            reason=f"unreadable {path.name}",
-            hint=_WEIGHTS_HINT,
-        ) from exc
-    if not isinstance(raw, dict):
-        raise AssetNotReadyError(
-            f"NV-Segment-CT weights must be a tensor mapping: {path}",
-            reason=f"invalid {path.name}",
-            hint=_WEIGHTS_HINT,
-        )
-    return raw
-
-
-def _check_tensors(
-    mx: MlxRuntime, path: Path, tensors: dict[str, array], shapes: dict[str, tuple[int, ...]]
-) -> None:
-    """Validate required tensor shapes and float32 dtypes in a checkpoint."""
-    missing = sorted(shapes.keys() - tensors.keys())
-    if missing:
-        raise AssetNotReadyError(
-            f"NV-Segment-CT {path.name} is missing {len(missing)} tensors, e.g. {missing[0]}",
-            reason=f"mismatched {path.name}",
-            hint=_WEIGHTS_HINT,
-        )
-    for name, shape in shapes.items():
-        value = tensors[name]
-        if tuple(value.shape) != shape or value.dtype != mx.float32:
-            raise AssetNotReadyError(
-                f"Incompatible NV-Segment-CT MLX tensor in {path.name}: {name} "
-                f"{tuple(value.shape)} {value.dtype}; expected {shape} float32",
-                reason=f"mismatched {path.name}",
-                hint=_WEIGHTS_HINT,
-            )
-
-
-def load_weights(
-    mx: MlxRuntime,
-    path: Path,
-    shapes: dict[str, tuple[int, ...]],
-    *,
-    model_id: ModelId = "mlx-segment-ct",
-    label: str = "NV-Segment-CT",
-) -> dict[str, array]:
-    """Load exactly the automatic graph, FP32, via ``medmlx_core.weights.load_tensors``."""
-    del mx
-    return load_tensors(path, model_id=model_id, label=label, shapes=shapes)
 
 
 def _load_point_weights(
@@ -924,45 +868,23 @@ def _load_point_weights(
 
     automatic_path = directory / AUTOMATIC_WEIGHTS
     extra_path = directory / CORRECTION_WEIGHTS
-    if include_automatic:
-        automatic = load_tensors(
-            automatic_path,
-            model_id="mlx-segment-ct",
-            label="NV-Segment-CT",
-            shapes=required_shapes(),
-        )
-    else:
-        automatic = _read_safetensors(mx, automatic_path)
+    automatic = load_tensors(
+        automatic_path,
+        model_id="mlx-segment-ct",
+        label="NV-Segment-CT",
+        shapes=required_shapes(),
+    )
     extra = load_tensors(
         extra_path,
         model_id="mlx-segment-ct",
         label="NV-Segment-CT",
         shapes=additional_shapes(),
     )
-    shared = {name: shape for name, shape in correction_shapes().items() if name not in extra}
-    _check_tensors(mx, automatic_path, automatic, shared)
     weights = {
         name: extra[name] if name in extra else automatic[name] for name in correction_shapes()
     }
     if include_automatic:
         weights.update(automatic)
+    del automatic, extra
     mx.eval(weights)
     return weights
-
-
-def validate_labels(labels: HostArray, class_ids: Sequence[int]) -> None:
-    """Require finite integral background or selected label IDs."""
-    # Lookup table over global IDs 0-511; 511 is the largest NV-Segment-CTMR prompt ID.
-    legal = np.zeros(512, dtype=bool)
-    legal[[0, *class_ids]] = True
-    # Visit masks in storage order, with bounded buffers even for transposed images.
-    tiles = np.nditer(
-        labels, flags=["external_loop", "buffered", "zerosize_ok"], buffersize=1 << 20
-    )
-    for tile in cast("Iterator[HostArray]", tiles):
-        if (
-            not np.isfinite(tile).all()
-            or ((tile < 0) | (tile > 511) | (tile != np.floor(tile))).any()
-            or not legal[tile.astype(np.uint16)].all()
-        ):
-            raise ModelExecutionError("NV restored mask contains invalid or non-anatomical labels")

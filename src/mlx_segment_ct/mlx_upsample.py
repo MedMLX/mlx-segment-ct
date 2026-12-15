@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from functools import lru_cache
+from typing import TYPE_CHECKING, Protocol, cast
 
 from medmlx_core.typing import MlxRuntime
 
@@ -132,6 +133,35 @@ for (uint i = 0; i < ROW_FRAGMENTS; ++i) {
 """
 
 
+class _MetalKernel(Protocol):
+    def __call__(
+        self,
+        *,
+        inputs: list[array],
+        template: list[tuple[str, int | bool]],
+        grid: tuple[int, int, int],
+        threadgroup: tuple[int, int, int],
+        output_shapes: list[tuple[int, ...]],
+        output_dtypes: list[object],
+    ) -> tuple[array, ...]: ...
+
+
+@lru_cache(maxsize=4)
+def _upsample_kernel(mx: MlxRuntime) -> _MetalKernel:
+    """Compile and cache the stride-2 ordered transposed-conv kernel per MLX runtime."""
+    return cast(
+        _MetalKernel,
+        mx.fast.metal_kernel(
+            name="vista_ordered_stride2_deconv",
+            input_names=["X", "W", "SKIP"],
+            output_names=["Y"],
+            source=_SOURCE,
+            header="#include <metal_simdgroup_matrix>\n#pragma clang fp contract(off)\n",
+            compile_options={"math_mode": "safe"},
+        ),
+    )
+
+
 class AutomaticUpsample:
     """Apply kernel 3, stride 2, padding 1, and output padding 1 without bias.
 
@@ -149,14 +179,7 @@ class AutomaticUpsample:
             mx.reshape(mx.transpose(weight, (2, 3, 4, 0, 1)), (27, *weight.shape[:2]))
         )
         mx.eval(self.weights)
-        self.kernel = mx.fast.metal_kernel(
-            name="vista_ordered_stride2_deconv",
-            input_names=["X", "W", "SKIP"],
-            output_names=["Y"],
-            source=_SOURCE,
-            header="#include <metal_simdgroup_matrix>\n#pragma clang fp contract(off)\n",
-            compile_options={"math_mode": "safe"},
-        )
+        self.kernel = _upsample_kernel(mx)
 
     def __call__(self, x: array, *, skip: array | None = None) -> array:
         """Run all taps and optionally add a matching float32 NCDHW skip before storing."""

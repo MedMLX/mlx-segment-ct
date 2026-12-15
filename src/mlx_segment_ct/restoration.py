@@ -239,7 +239,8 @@ class ScoreRestorer:
         if self._offsets[bucket] == self._offsets[bucket + 1]:
             return
         edge = lower if lower is not None else upper
-        assert edge is not None
+        if edge is None:
+            raise RuntimeError("Score restoration bucket received no boundary planes")
         pair = (edge, upper if upper is not None else edge)  # clamp to the grid's edge plane
         # Cells (padded by one so clamped corners repeat the edge) whose eight corners agree.
         low, high = (np.pad(plane.labels, 1, mode="edge") for plane in pair)
@@ -284,7 +285,8 @@ class ScoreRestorer:
             self._restore_separable(bucket, self._axis_buckets, uniform, first, step, interpolate)
             return
 
-        assert self._order is not None
+        if self._order is None:
+            raise RuntimeError("Non-separable score restoration requires voxel bucket ordering")
         indices = self._order[self._offsets[bucket] : self._offsets[bucket + 1]]
         output = self._output.reshape(-1)
         for start in range(0, indices.size, step):
