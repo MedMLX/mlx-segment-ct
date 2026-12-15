@@ -26,8 +26,8 @@ Segment CT anatomy automatically or with anatomy names and clicks, using NVIDIA 
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
-| `mlx-segment-ct` | 872 MB | 3.6 GB | Apple M1 Max, all classes of AMOS22 `amos_0008` (768×768×101 abdominal CT) |
-| `mlx-segment-ctmr` | 872 MB | 5.2 GB | Apple M1 Max, all classes of AMOS22 `amos_0544` (576×468×72 abdominal MRI) |
+| `mlx-segment-ct` | 872 MB | 3.6 GB measured, 6.0 GB declared to MedMLX | Apple M1 Max, all classes of AMOS22 `amos_0008` (768×768×101 abdominal CT) |
+| `mlx-segment-ctmr` | 872 MB | 5.2 GB measured, 11.0 GB declared to MedMLX | Apple M1 Max, all classes of AMOS22 `amos_0544` (576×468×72 abdominal MRI) |
 
 ## Install
 
@@ -199,7 +199,7 @@ labels = interactive_labels(logits, request)
 Use the [MedMLX MCP server](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `mlx-segment-ct` and `mlx-segment-ctmr` from an MCP client. Weights download on first use.
 
 ```sh
-uv tool install --python 3.13 "medmlx[segment,mcp]"
+uv tool install --python 3.13 --with "medmlx-core>=0.3.6,<0.3.7" "medmlx[segment,mcp]"
 MEDMLX="$(uv tool dir --bin --color never)/medmlx"
 mkdir -p "$HOME/medmlx-work"
 claude mcp add --scope user medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-work"

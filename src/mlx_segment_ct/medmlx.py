@@ -18,6 +18,7 @@ from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, cast, overload
 
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.typing import MlxRuntime
 
 from mlx_segment_ct._types import (
@@ -51,12 +52,12 @@ if TYPE_CHECKING:
     from mlx_segment_ct.bundle_transforms import Intensity
     from mlx_segment_ct.restoration import ScoreRestorer
 
-MODEL = {
+MODEL: ModelDeclaration = {
     "id": "mlx-segment-ct",
     "label": "NV-Segment-CT",
     "task": "segmentation",
     "run": "mlx_segment_ct.medmlx:run",
-    # Measured MLX peak for all classes of a 768x768x101 abdominal CT; larger inputs need more.
+    # Memory declared for all classes of a 768x768x101 abdominal CT.
     "peak_memory_gb": 6.0,
     "summary": (
         "NVIDIA NV-Segment-CT/CTMR (VISTA-3D) CT and MRI segmentation: all supported classes, "
@@ -65,12 +66,12 @@ MODEL = {
 }
 
 
-CTMR_MODEL = {
+CTMR_MODEL: ModelDeclaration = {
     "id": "mlx-segment-ctmr",
     "label": "NV-Segment-CTMR",
     "task": "segmentation",
     "run": "mlx_segment_ct.medmlx:run",
-    # Measured MLX peak for all classes of a 576x468x72 abdominal MRI; larger inputs need more.
+    # Memory declared for all classes of a 576x468x72 abdominal MRI.
     "peak_memory_gb": 11.0,
     "summary": (
         "NVIDIA NV-Segment-CTMR CT/MRI segmentation; NVIDIA does not support point correction."
