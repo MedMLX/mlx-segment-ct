@@ -86,6 +86,63 @@ def test_point_tokens_transformer_and_long_attention(mx: MlxRuntime) -> None:
     assert_numerical(result, data["long_attention"])
 
 
+def identity_attention(mx: MlxRuntime) -> tuple[PointModel, str]:
+    """Use identity projections so attention has a closed-form reference."""
+    _, weights = fixture_weights("point_transformer", mx)
+    prefix = "point_head.transformer.final_attn_token_to_image"
+    for projection in ("q", "k", "v", "out"):
+        layer = f"{prefix}.{projection}_proj"
+        weights[f"{layer}.weight"] = native(mx, np.eye(48, dtype=np.float32))
+        weights[f"{layer}.bias"] = native(mx, np.zeros(48, dtype=np.float32))
+    return PointModel(weights, mx=mx), prefix
+
+
+def test_long_attention_preserves_query_order_across_chunks(mx: MlxRuntime) -> None:
+    """Five queries on the 128-cube grid span two chunks."""
+    model, prefix = identity_attention(mx)
+    levels = np.linspace(-0.5, 0.5, 5, dtype=np.float32)[None, :, None]
+    queries = native(mx, np.broadcast_to(levels, (1, 5, 48)).copy())
+    values = np.ones((1, 64**3, 48), dtype=np.float32)
+    values[:, 1::2] = -1
+    keys = native(mx, values)
+    actual = model.attention(queries, keys, keys, prefix)
+    # Equal numbers of +1 and -1 with scores +s and -s give tanh(s).
+    expected = np.tanh(levels.astype(np.float64) * np.sqrt(12.0))
+    assert_numerical(actual, np.broadcast_to(expected, (1, 5, 48)))
+
+
+@pytest.mark.parametrize("spatial", [4096, 4099])
+def test_long_attention_preserves_uniform_mean(mx: MlxRuntime, spatial: int) -> None:
+    """Zero queries give the exact mean, including an odd final position."""
+    model, prefix = identity_attention(mx)
+    queries = native(mx, np.zeros((1, 4, 48), dtype=np.float32))
+    values = np.zeros((1, spatial, 48), dtype=np.float32)
+    if spatial == 4096:
+        # The small increments must survive cancellation of the two large blocks.
+        small = 1.0 + 2.0**-16
+        patterns = np.array(
+            [
+                [64, small, -64, small],
+                [2**25, -(2**25), 1, 1],
+                [2**25, 1, -(2**25), 1],
+            ],
+            dtype=np.float32,
+        )
+        values[0] = np.tile(np.repeat(patterns.T, 64, axis=0), (16, 16))
+        # A small value can also disappear inside the first dot product.
+        values[0, :, 0] = 0
+        values[0, [0, 1, 8], 0] = [2**25, 1, -(2**25)]
+        # Compensating terms can themselves cancel at a later level.
+        values[0, :, 1] = 0
+        values[0, [0, 2048, 1024, 3072, 1], 1] = [2**51, -(2**25), -(2**51), 1, 2**25]
+    else:
+        values[0, -1] = spatial
+    keys = native(mx, values)
+    actual = model.attention(queries, keys, keys, prefix)
+    mean = values.mean(axis=1, dtype=np.float64, keepdims=True)
+    assert_numerical(actual, np.broadcast_to(mean, (1, 4, 48)))
+
+
 def test_point_normalization_matches_upstream() -> None:
     """Compare point normalization with the recorded source result."""
     data, _ = load_fixture("point_normalization")
