@@ -8,10 +8,11 @@ vista3d132 graph.
 
 from __future__ import annotations
 
+import math
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
-from medmlx_core.declarations import ModelDeclaration
+from medmlx_core.declarations import EstimateImage, ModelDeclaration
 from medmlx_core.weights import load_tensors
 
 from mlx_segment_ct._runner import Vista3dModel, load_model_for, run_once
@@ -45,6 +46,8 @@ MODEL: ModelDeclaration = {
     "task": "segmentation",
     "input_requirements": [{"images": {"image_path": {"modality": "CT", "units": "HU"}}}],
     "run": "mlx_segment_ct.medmlx:run",
+    "validate_arguments": "mlx_segment_ct._validation:validate_arguments",
+    "estimate_peak_bytes": "mlx_segment_ct.medmlx:estimate_peak_bytes",
     "cohort": "mlx_segment_ct.medmlx:load_model",
     # Measured MLX peak for all classes of a 768x768x101 abdominal CT; larger inputs need more.
     "peak_memory_gb": 3.6,
@@ -68,6 +71,8 @@ CTMR_MODEL: ModelDeclaration = {
         {"images": {"image_path": {"modality": "MRI"}}},
     ],
     "run": "mlx_segment_ct.medmlx:run",
+    "validate_arguments": "mlx_segment_ct._validation:validate_arguments",
+    "estimate_peak_bytes": "mlx_segment_ct.medmlx:estimate_peak_bytes",
     "cohort": "mlx_segment_ct.medmlx:load_model",
     # Measured MLX peak for all classes of a 576x468x72 abdominal MRI; larger inputs need more.
     "peak_memory_gb": 5.2,
@@ -124,6 +129,27 @@ def load_model(
         interactive=interactive,
         tensor_loader=load_tensors,
     )
+
+
+def estimate_peak_bytes(
+    *, arguments: Mapping[str, object], images: Sequence[EstimateImage],
+    device: Mapping[str, object],
+) -> int | None:
+    """Allow for VISTA's 1.5 mm working grid and restored full-size outputs."""
+    if len(images) != 1 or arguments.get("weights_path") is not None:
+        return None
+    shape, spacing = images[0]["shape"], images[0]["spacing_mm"]
+    if len(shape) != 3 or not spacing or len(spacing) != 3:
+        return None
+    extent = [n * mm for n, mm in zip(shape, spacing, strict=True)]
+    if not all(math.isfinite(x) and 0 < x < 2**31 for x in extent):
+        return None
+    if arguments.get("previous_logits_path") or arguments.get("points"):
+        return None
+    # Use the all-class peak as a conservative tile budget for prompts too.
+    baseline = 5_200_000_000 if arguments.get("model") == "mlx-segment-ctmr" else 3_600_000_000
+    voxels = math.prod(math.ceil(n / 1.5) for n in extent)
+    return baseline + 4 * math.prod(shape) + 8 * voxels
 
 
 def run(

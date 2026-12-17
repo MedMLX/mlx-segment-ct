@@ -87,6 +87,60 @@ def validate_restoration(restoration: object) -> Restoration:
     return restoration
 
 
+def validate_arguments(
+    *,
+    model: ModelId,
+    segment_all: bool,
+    classes: str | Sequence[str] | Sequence[int] | None,
+    previous_logits_path: str | os.PathLike[str] | None,
+    points: Sequence[Sequence[float]] | None,
+    point_labels: Sequence[int] | None,
+    point_start: int,
+    interactive: bool,
+    modality: Modality | None,
+    precision: Precision,
+    restoration: Restoration,
+    **_: object,
+) -> tuple[Prompt | InteractivePrompt, Precision, Restoration]:
+    """Check class and point prompts independently of paths and model loading."""
+    for name, value in (
+        ("segment_all", segment_all),
+        ("interactive", interactive),
+    ):
+        if not isinstance(cast("object", value), bool):
+            raise InvalidInputError(f"NV-Segment-CT {name} must be true or false")
+    checkpoint = validate_checkpoint(model)
+    prompt, label_prompt = _classes(classes)
+    validated_restoration = validate_restoration(restoration)
+    validated_precision = validate_precision(precision)
+    rules = label_rules(checkpoint)
+    if modality is not None and not isinstance(cast("object", modality), str):
+        raise InvalidInputError("NV-Segment-CT modality must be a string")
+    point_mode = interactive or points is not None or point_labels is not None
+    if point_mode:
+        if segment_all:
+            raise InvalidInputError("Point prompts cannot be combined with segment_all")
+        plan: Prompt | InteractivePrompt = resolve_interactive_request(
+            prompt, label_prompt, points, point_labels, rules
+        )
+        if type(point_start) is not int or not 0 <= point_start < len(plan.points):
+            raise InvalidInputError("point_start must identify at least one new click")
+    else:
+        if previous_logits_path is not None or point_start != 0:
+            raise InvalidInputError("previous logits and point_start require point prompts")
+        plan = resolve_request(
+            segment_all=segment_all, prompt=prompt, label_prompt=label_prompt, rules=rules
+        )
+    if modality is not None:
+        if not isinstance(plan, Prompt) or not plan.segment_all:
+            raise InvalidInputError(
+                "NV-Segment-CT modality selects the all-classes set; it cannot be combined "
+                "with label or point prompts"
+            )
+        rules.everything_labels(modality)
+    return plan, validated_precision, validated_restoration
+
+
 def validate_run_inputs(
     *,
     model: ModelId,
@@ -105,47 +159,18 @@ def validate_run_inputs(
     restoration: Restoration,
 ) -> ValidatedRequest:
     """Validate every runner argument before touching MLX or checkpoint weights."""
-    for name, value in (
-        ("segment_all", segment_all),
-        ("interactive", interactive),
-    ):
-        if not isinstance(cast("object", value), bool):
-            raise InvalidInputError(f"NV-Segment-CT {name} must be true or false")
-    checkpoint = validate_checkpoint(model)
-    prompt, label_prompt = _classes(classes)
-    validated_restoration = validate_restoration(restoration)
-    validated_precision = validate_precision(precision)
-    rules = label_rules(checkpoint)
-    if modality is not None and not isinstance(cast("object", modality), str):
-        raise InvalidInputError("NV-Segment-CT modality must be a string")
+    plan, validated_precision, validated_restoration = validate_arguments(
+        model=model, segment_all=segment_all, classes=classes,
+        previous_logits_path=previous_logits_path, points=points, point_labels=point_labels,
+        point_start=point_start, interactive=interactive, modality=modality, precision=precision,
+        restoration=restoration,
+    )
     image_file = _nifti_file(image_path, "image_path")
     previous_file = None
     if previous_logits_path is not None:
         previous_file = Path(previous_logits_path).expanduser().absolute()
         if not previous_file.is_file() or previous_file.suffix != ".npy":
             raise InvalidInputError("previous_logits_path must be an existing float32 .npy file")
-    point_mode = interactive or points is not None or point_labels is not None
-    if point_mode:
-        if segment_all:
-            raise InvalidInputError("Point prompts cannot be combined with segment_all")
-        plan: Prompt | InteractivePrompt = resolve_interactive_request(
-            prompt, label_prompt, points, point_labels, rules
-        )
-        if type(point_start) is not int or not 0 <= point_start < len(plan.points):
-            raise InvalidInputError("point_start must identify at least one new click")
-    else:
-        if previous_file is not None or point_start != 0:
-            raise InvalidInputError("previous logits and point_start require point prompts")
-        plan = resolve_request(
-            segment_all=segment_all, prompt=prompt, label_prompt=label_prompt, rules=rules
-        )
-    if modality is not None:
-        if not isinstance(plan, Prompt) or not plan.segment_all:
-            raise InvalidInputError(
-                "NV-Segment-CT modality selects the all-classes set; it cannot be combined "
-                "with label or point prompts"
-            )
-        rules.everything_labels(modality)
     sources = [path for path in (image_file, previous_file) if path is not None]
     destination = output_targets(
         output_dir, {"mask": MASK_FILENAME}, overwrite=overwrite, inputs=sources
