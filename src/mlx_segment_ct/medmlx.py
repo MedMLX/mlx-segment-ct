@@ -37,6 +37,7 @@ from mlx_segment_ct._validation import (
     resolve_interactive_request,
     resolve_request,
 )
+from mlx_segment_ct.labels import CTMR_LABELS, LABELS
 
 MODEL: ModelDeclaration = {
     "id": "mlx-segment-ct",
@@ -51,6 +52,7 @@ MODEL: ModelDeclaration = {
         "NVIDIA NV-Segment-CT (VISTA-3D) CT segmentation: all supported classes, "
         "class prompts by name or ID, interactive points, or correction of previous logits."
     ),
+    "labels": {str(value): name for value, name in LABELS},
     "example_arguments": {
         "image_path": "ct.nii.gz",
         "output_dir": "segment_ct_out",
@@ -73,6 +75,7 @@ CTMR_MODEL: ModelDeclaration = {
         "NVIDIA NV-Segment-CTMR CT/MRI segmentation. Without prompts, set modality to "
         "CT_BODY, MRI_BODY (default) or MRI_BRAIN. NVIDIA does not support point correction."
     ),
+    "labels": {str(value): name for value, name in CTMR_LABELS},
     "example_arguments": {
         "image_path": "mri.nii.gz",
         "output_dir": "segment_ctmr_out",
