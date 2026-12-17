@@ -67,8 +67,18 @@ CTMR_MODEL: ModelDeclaration = {
     "label": "NV-Segment-CTMR",
     "task": "segmentation",
     "input_requirements": [
-        {"images": {"image_path": {"modality": "CT"}}},
-        {"images": {"image_path": {"modality": "MRI"}}},
+        {
+            "images": {"image_path": {"modality": "CT", "units": "HU"}},
+            "arguments": {"modality": "CT_BODY"},
+        },
+        {
+            "images": {"image_path": {"modality": "MRI"}},
+            "arguments": {"modality": "MRI_BODY"},
+        },
+        {
+            "images": {"image_path": {"modality": "MRI"}},
+            "arguments": {"modality": "MRI_BRAIN"},
+        },
     ],
     "run": "mlx_segment_ct.medmlx:run",
     "validate_arguments": "mlx_segment_ct._validation:validate_arguments",
