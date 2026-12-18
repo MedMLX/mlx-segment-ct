@@ -12,7 +12,7 @@ import math
 import os
 from collections.abc import Mapping, Sequence
 
-from medmlx_core.declarations import EstimateImage, ModelDeclaration
+from medmlx_core.declarations import EstimateImage, ModelDeclaration, physical_extent_mm
 from medmlx_core.weights import load_tensors
 
 from mlx_segment_ct._runner import Vista3dModel, load_model_for, run_once
@@ -148,11 +148,9 @@ def estimate_peak_bytes(
     """Allow for VISTA's 1.5 mm working grid and restored full-size outputs."""
     if len(images) != 1 or arguments.get("weights_path") is not None:
         return None
-    shape, spacing = images[0]["shape"], images[0]["spacing_mm"]
-    if len(shape) != 3 or not spacing or len(spacing) != 3:
-        return None
-    extent = [n * mm for n, mm in zip(shape, spacing, strict=True)]
-    if not all(math.isfinite(x) and 0 < x < 2**31 for x in extent):
+    shape = images[0]["shape"]
+    extent = physical_extent_mm(images[0])
+    if extent is None:
         return None
     if arguments.get("previous_logits_path") or arguments.get("points"):
         return None
