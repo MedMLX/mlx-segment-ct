@@ -16,7 +16,7 @@ Segment CT or MRI by structure name or automatically. VISTA-3D also accepts clic
 
 <sub>VISTA-3D labels on an [AMOS22](https://doi.org/10.5281/zenodo.7262581) abdominal CT (Ji et al., 2022). Image shared under CC BY-SA 4.0.</sub>
 
-[Model guide](https://medmlx.org/models/mlx-segment-ct/) · [CT weights](https://huggingface.co/MedMLX/vista3d-ct-mlx) · [CTMR weights](https://huggingface.co/MedMLX/vista3d-ctmr-mlx) · [Original model](https://github.com/NVIDIA-Medtech/NV-Segment-CTMR)
+[Model guide](https://medmlx.org/models/mlx-segment-ct/) · [Get started with MedMLX](https://medmlx.org/get-started/) · [CT weights](https://huggingface.co/MedMLX/vista3d-ct-mlx) · [CTMR weights](https://huggingface.co/MedMLX/vista3d-ctmr-mlx) · [Original model](https://github.com/NVIDIA-Medtech/NV-Segment-CTMR)
 
 </div>
 
