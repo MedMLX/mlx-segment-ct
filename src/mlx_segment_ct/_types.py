@@ -96,6 +96,9 @@ class Metrics(TypedDict):
     count_buffer_bytes: NotRequired[int]
     label_buffer_bytes: NotRequired[int]
     accumulator_dtype: NotRequired[str]
+    label_reduction_path: NotRequired[str]
+    score_slab_bytes: NotRequired[int]
+    device_max_buffer_bytes: NotRequired[int | None]
 
 
 class OutputLabel(TypedDict):
@@ -142,6 +145,9 @@ class Details(TypedDict, total=False):
     padding_mode: str
     padded_shape: list[int]
     predicted_accumulator_bytes: int
+    label_reduction_path: str
+    score_slab_bytes: int
+    device_max_buffer_bytes: int | None
     modality: str
     checkpoint: str
     restoration: str
@@ -229,6 +235,9 @@ class RollingMetrics(TypedDict):
     count_buffer_bytes: int
     label_buffer_bytes: int
     accumulator_dtype: str
+    label_reduction_path: str
+    score_slab_bytes: int
+    device_max_buffer_bytes: int | None
 
 
 class SlidingWindowCall(Protocol):
@@ -267,3 +276,6 @@ class RollingMetricsBuilder(TypedDict):
     count_buffer_bytes: NotRequired[int]
     label_buffer_bytes: NotRequired[int]
     accumulator_dtype: NotRequired[str]
+    label_reduction_path: NotRequired[str]
+    score_slab_bytes: NotRequired[int]
+    device_max_buffer_bytes: NotRequired[int | None]

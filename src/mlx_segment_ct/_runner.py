@@ -60,11 +60,36 @@ if TYPE_CHECKING:
     from mlx_segment_ct.mlx_point import PointModel
     from mlx_segment_ct.restoration import ScoreRestorer
 
+# Measured on an M1 Max (commit b674627): 1 GiB cut peak footprint from 15.87 to 9.35 GB
+# (CT) and 22.94 to 11.98 GB (MRI) for 3.6-5.7% more wall time. MEDMLX_MLX_CACHE_LIMIT_MB
+# overrides it.
 _CACHE_LIMIT_BYTES = 1 << 30
 _INFERENCE_LOCK = Lock()
 _NETWORK_FAILURE = (
     "NV-Segment-CT MLX network failed; its ordered FP32 kernels need Apple Silicon Metal"
 )
+
+
+def cache_limit_bytes() -> int | None:
+    """The cache cap to apply, parsed like ``medmlx_core.runtime.apply_default_cache_limit``.
+
+    ``MEDMLX_MLX_CACHE_LIMIT_MB`` is a non-negative integer in MiB; ``off``,
+    ``unlimited`` or ``none`` returns ``None`` and leaves the current limit alone.
+    """
+    from medmlx_core.runtime import CACHE_LIMIT_VARIABLE
+
+    raw = os.environ.get(CACHE_LIMIT_VARIABLE)
+    if raw is None or not raw.strip():
+        return _CACHE_LIMIT_BYTES
+    text = raw.strip().casefold()
+    if text in {"off", "unlimited", "none"}:
+        return None
+    if not (text.isascii() and text.isdigit()):
+        raise InvalidInputError(
+            f"{CACHE_LIMIT_VARIABLE} must be a non-negative integer (MiB) or "
+            f"'unlimited'; got {raw!r}"
+        )
+    return int(text) << 20
 
 
 class TensorLoader(Protocol):
@@ -304,9 +329,12 @@ def _infer_and_publish(
     # MLX memory limits and the peak counter are shared by requests in this process.
     with _INFERENCE_LOCK:
         mx.synchronize()
-        previous_limit = mx.set_cache_limit(_CACHE_LIMIT_BYTES)
+        cache_limit = cache_limit_bytes()
+        previous_limit = mx.set_cache_limit(cache_limit) if cache_limit is not None else None
         try:
-            if previous_limit < _CACHE_LIMIT_BYTES:
+            if cache_limit is not None and previous_limit is not None and (
+                previous_limit < cache_limit
+            ):
                 mx.set_cache_limit(previous_limit)
             mx.reset_peak_memory()
             if isinstance(plan, InteractivePrompt):
@@ -346,7 +374,8 @@ def _infer_and_publish(
             mx.synchronize()
             peak_memory = mx.get_peak_memory()
         finally:
-            mx.set_cache_limit(previous_limit)
+            if previous_limit is not None:
+                mx.set_cache_limit(previous_limit)
     revision = cached_revision if cached_revision is not None else weights_revision(weights_dir)
     details.update(
         weights_revision=revision,
@@ -721,6 +750,9 @@ def _segment(
         "padding_mode": "replicate",
         "padded_shape": rolling["padded_shape"],
         "predicted_accumulator_bytes": rolling["predicted_accumulator_bytes"],
+        "label_reduction_path": rolling["label_reduction_path"],
+        "score_slab_bytes": rolling["score_slab_bytes"],
+        "device_max_buffer_bytes": rolling["device_max_buffer_bytes"],
         "patch_count": patch_count,
         "load_preprocess_seconds": round(load_seconds, 6),
         "inference_stitch_seconds": round(inference_seconds, 6),
