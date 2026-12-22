@@ -7,9 +7,8 @@ from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
-from medmlx_core.errors import InvalidInputError
 
-from mlx_segment_ct import _runner, streaming
+from mlx_segment_ct import streaming
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -110,36 +109,3 @@ def test_metal_and_host_paths_agree_and_report_their_path(
     assert host_metrics.get("device_max_buffer_bytes") == slab - 1
     assert np.array_equal(metal, host)
     assert metal.dtype == host.dtype
-
-
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [
-        (None, 1 << 30),
-        ("", 1 << 30),
-        ("  ", 1 << 30),
-        ("512", 512 << 20),
-        ("0", 0),
-        (" 2048 ", 2048 << 20),
-        ("off", None),
-        ("Unlimited", None),
-        ("NONE", None),
-    ],
-)
-def test_cache_limit_honors_environment(
-    monkeypatch: pytest.MonkeyPatch, value: str | None, expected: int | None
-) -> None:
-    """Parse MEDMLX_MLX_CACHE_LIMIT_MB the way medmlx_core does."""
-    if value is None:
-        monkeypatch.delenv("MEDMLX_MLX_CACHE_LIMIT_MB", raising=False)
-    else:
-        monkeypatch.setenv("MEDMLX_MLX_CACHE_LIMIT_MB", value)
-    assert _runner.cache_limit_bytes() == expected
-
-
-@pytest.mark.parametrize("value", ["-1", "1.5", "1GiB", "١٢"])
-def test_cache_limit_rejects_malformed_values(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
-    """Invalid values fail loudly instead of falling back to the default."""
-    monkeypatch.setenv("MEDMLX_MLX_CACHE_LIMIT_MB", value)
-    with pytest.raises(InvalidInputError, match="MEDMLX_MLX_CACHE_LIMIT_MB"):
-        _runner.cache_limit_bytes()

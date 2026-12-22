@@ -70,28 +70,6 @@ _NETWORK_FAILURE = (
 )
 
 
-def cache_limit_bytes() -> int | None:
-    """The cache cap to apply, parsed like ``medmlx_core.runtime.apply_default_cache_limit``.
-
-    ``MEDMLX_MLX_CACHE_LIMIT_MB`` is a non-negative integer in MiB; ``off``,
-    ``unlimited`` or ``none`` returns ``None`` and leaves the current limit alone.
-    """
-    from medmlx_core.runtime import CACHE_LIMIT_VARIABLE
-
-    raw = os.environ.get(CACHE_LIMIT_VARIABLE)
-    if raw is None or not raw.strip():
-        return _CACHE_LIMIT_BYTES
-    text = raw.strip().casefold()
-    if text in {"off", "unlimited", "none"}:
-        return None
-    if not (text.isascii() and text.isdigit()):
-        raise InvalidInputError(
-            f"{CACHE_LIMIT_VARIABLE} must be a non-negative integer (MiB) or "
-            f"'unlimited'; got {raw!r}"
-        )
-    return int(text) << 20
-
-
 class TensorLoader(Protocol):
     """Callable matching ``medmlx_core.weights.load_tensors``."""
 
@@ -329,13 +307,7 @@ def _infer_and_publish(
     # MLX memory limits and the peak counter are shared by requests in this process.
     with _INFERENCE_LOCK:
         mx.synchronize()
-        cache_limit = cache_limit_bytes()
-        previous_limit = mx.set_cache_limit(cache_limit) if cache_limit is not None else None
-        try:
-            if cache_limit is not None and previous_limit is not None and (
-                previous_limit < cache_limit
-            ):
-                mx.set_cache_limit(previous_limit)
+        with medmlx_runtime.bounded_cache_limit(mx, _CACHE_LIMIT_BYTES):
             mx.reset_peak_memory()
             if isinstance(plan, InteractivePrompt):
                 details = _interactive(
@@ -373,9 +345,6 @@ def _infer_and_publish(
                 )
             mx.synchronize()
             peak_memory = mx.get_peak_memory()
-        finally:
-            if previous_limit is not None:
-                mx.set_cache_limit(previous_limit)
     revision = cached_revision if cached_revision is not None else weights_revision(weights_dir)
     details.update(
         weights_revision=revision,
