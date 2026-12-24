@@ -14,6 +14,21 @@ from mlx_segment_ct.mlx_network import FEATURES, AutomaticModel, FeatureModel, r
 from mlx_segment_ct.mlx_upsample import AutomaticUpsample
 
 
+def _two_sum(left: array, right: array) -> tuple[array, array]:
+    """Return the rounded sum and its FP32 residual using Knuth's TwoSum."""
+    total = left + right
+    part = total - left
+    return total, (left - (total - part)) + (right - part)
+
+
+def _spatial_pairs(mx: MlxRuntime, terms: array) -> tuple[array, array]:
+    """Pair halves of the spatial axis, carrying an unpaired value with zero."""
+    if terms.shape[2] % 2:
+        terms = mx.pad(terms, [(0, 0), (0, 0), (0, 1), (0, 0), (0, 0)])
+    mid = terms.shape[2] // 2
+    return _two_sum(terms[:, :, :mid], terms[:, :, mid:])
+
+
 class PointModel(FeatureModel):
     """One target's point branch; previous-mask combination belongs to the inferer.
 
@@ -92,6 +107,31 @@ class PointModel(FeatureModel):
             1e-5,
         )
 
+    def _long_attention(self, probabilities: array, values: array) -> array:
+        """Sum at least 4096 weighted values per query without a long FP32 dot product."""
+        mx = self.mx
+        queries = probabilities.shape[2]
+        # Each query expands to one full copy of the values. Target 192 MiB per
+        # product (four queries on the 128-cube grid), even for many clicks.
+        step = max(1, (192 << 20) // values.nbytes)
+        chunks: list[array] = []
+        for start in range(0, queries, step):
+            weights = mx.transpose(probabilities[:, :, start : start + step], (0, 1, 3, 2))
+            terms = weights[..., None] * values[:, :, :, None, :]
+            # Keep a low component through the tree. Summing all residuals at
+            # once loses small terms when larger residuals subsequently cancel.
+            high, low = _spatial_pairs(mx, terms)
+            while high.shape[2] > 1:
+                high, error = _spatial_pairs(mx, high)
+                carried, tail = _spatial_pairs(mx, low)
+                high, correction = _two_sum(high, error + carried)
+                low = correction + tail
+            chunk = (high + low)[:, :, 0]
+            if queries > step:
+                mx.async_eval(chunk)
+            chunks.append(chunk)
+        return mx.concatenate(chunks, axis=2)
+
     def attention(self, q: array, k: array, v: array, prefix: str) -> array:
         """Four-head attention on ``(1, tokens, 48)`` inputs; returns ``(1, len(q), 48)``."""
         mx = self.mx
@@ -107,14 +147,8 @@ class PointModel(FeatureModel):
         probabilities = mx.softmax(
             (q @ mx.transpose(k, (0, 1, 3, 2))) / q.shape[-1] ** 0.5, axis=-1, precise=True
         )
-        if v.shape[-2] >= 4096:
-            # A single long FP32 contraction accumulates observable point-mask drift.
-            # Bound its accumulation depth, then reduce the partial dot products.
-            batch, num_heads, queries, spatial = probabilities.shape
-            tiles = spatial // 256
-            partial = mx.reshape(probabilities, (batch, num_heads, queries, tiles, 256))
-            values = mx.reshape(v, (batch, num_heads, tiles, 256, v.shape[-1]))
-            result = mx.sum(mx.transpose(partial, (0, 1, 3, 2, 4)) @ values, axis=2)
+        if v.shape[-2] >= 4096 and q.shape[-2]:
+            result = self._long_attention(probabilities, v)
         else:
             result = probabilities @ v
         result = mx.transpose(result, (0, 2, 1, 3))

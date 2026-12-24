@@ -8,10 +8,11 @@ vista3d132 graph.
 
 from __future__ import annotations
 
+import math
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
-from medmlx_core.declarations import ModelDeclaration
+from medmlx_core.declarations import EstimateImage, ModelDeclaration, physical_extent_mm
 from medmlx_core.weights import load_tensors
 
 from mlx_segment_ct._runner import Vista3dModel, load_model_for, run_once
@@ -37,6 +38,7 @@ from mlx_segment_ct._validation import (
     resolve_interactive_request,
     resolve_request,
 )
+from mlx_segment_ct.labels import CTMR_LABELS, LABELS
 
 MODEL: ModelDeclaration = {
     "id": "mlx-segment-ct",
@@ -44,6 +46,8 @@ MODEL: ModelDeclaration = {
     "task": "segmentation",
     "input_requirements": [{"images": {"image_path": {"modality": "CT", "units": "HU"}}}],
     "run": "mlx_segment_ct.medmlx:run",
+    "validate_arguments": "mlx_segment_ct._validation:validate_arguments",
+    "estimate_peak_bytes": "mlx_segment_ct.medmlx:estimate_peak_bytes",
     "cohort": "mlx_segment_ct.medmlx:load_model",
     # Measured MLX peak for all classes of a 768x768x101 abdominal CT; larger inputs need more.
     "peak_memory_gb": 3.6,
@@ -51,6 +55,7 @@ MODEL: ModelDeclaration = {
         "NVIDIA NV-Segment-CT (VISTA-3D) CT segmentation: all supported classes, "
         "class prompts by name or ID, interactive points, or correction of previous logits."
     ),
+    "labels": {str(value): name for value, name in LABELS},
     "example_arguments": {
         "image_path": "ct.nii.gz",
         "output_dir": "segment_ct_out",
@@ -62,10 +67,22 @@ CTMR_MODEL: ModelDeclaration = {
     "label": "NV-Segment-CTMR",
     "task": "segmentation",
     "input_requirements": [
-        {"images": {"image_path": {"modality": "CT"}}},
-        {"images": {"image_path": {"modality": "MRI"}}},
+        {
+            "images": {"image_path": {"modality": "CT", "units": "HU"}},
+            "arguments": {"modality": "CT_BODY"},
+        },
+        {
+            "images": {"image_path": {"modality": "MRI"}},
+            "arguments": {"modality": "MRI_BODY"},
+        },
+        {
+            "images": {"image_path": {"modality": "MRI"}},
+            "arguments": {"modality": "MRI_BRAIN"},
+        },
     ],
     "run": "mlx_segment_ct.medmlx:run",
+    "validate_arguments": "mlx_segment_ct._validation:validate_arguments",
+    "estimate_peak_bytes": "mlx_segment_ct.medmlx:estimate_peak_bytes",
     "cohort": "mlx_segment_ct.medmlx:load_model",
     # Measured MLX peak for all classes of a 576x468x72 abdominal MRI; larger inputs need more.
     "peak_memory_gb": 5.2,
@@ -73,6 +90,7 @@ CTMR_MODEL: ModelDeclaration = {
         "NVIDIA NV-Segment-CTMR CT/MRI segmentation. Without prompts, set modality to "
         "CT_BODY, MRI_BODY (default) or MRI_BRAIN. NVIDIA does not support point correction."
     ),
+    "labels": {str(value): name for value, name in CTMR_LABELS},
     "example_arguments": {
         "image_path": "mri.nii.gz",
         "output_dir": "segment_ctmr_out",
@@ -121,6 +139,25 @@ def load_model(
         interactive=interactive,
         tensor_loader=load_tensors,
     )
+
+
+def estimate_peak_bytes(
+    *, arguments: Mapping[str, object], images: Sequence[EstimateImage],
+    device: Mapping[str, object],
+) -> int | None:
+    """Allow for VISTA's 1.5 mm working grid and restored full-size outputs."""
+    if len(images) != 1 or arguments.get("weights_path") is not None:
+        return None
+    shape = images[0]["shape"]
+    extent = physical_extent_mm(images[0])
+    if extent is None:
+        return None
+    if arguments.get("previous_logits_path") or arguments.get("points"):
+        return None
+    # Use the all-class peak as a conservative tile budget for prompts too.
+    baseline = 5_200_000_000 if arguments.get("model") == "mlx-segment-ctmr" else 3_600_000_000
+    voxels = math.prod(math.ceil(n / 1.5) for n in extent)
+    return baseline + 4 * math.prod(shape) + 8 * voxels
 
 
 def run(

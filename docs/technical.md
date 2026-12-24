@@ -1,11 +1,20 @@
 # Technical notes
 
+These notes cover how much memory and time the runner's optimizations save, and
+that the output masks stay byte-identical. The
+[README](https://github.com/MedMLX/mlx-segment-ct/blob/main/README.md) covers
+usage. Memory values use decimal GB.
+
+| Section | Result |
+| --- | --- |
+| [All-class CT score buffers](#all-class-ct-score-buffers) | Strip restoration cuts peak footprint by 463 MB for 0.65 s more |
+| [Automatic CT and MRI inference](#automatic-ct-and-mri-inference) | Peak process footprint drops 2.0–4.7 GB on both Macs; MRI peak MLX allocation halves |
+| [Preprocessing: 1.5 mm resampling](#preprocessing-15-mm-resampling) | Warm resampling call 1251 → 685 ms |
+| [Peak memory and score restoration](#peak-memory-and-score-restoration) | The 1 GiB cache limit removes 6.5 GB (CT) and 11.0 GB (MRI) of footprint |
+
 ## All-class CT score buffers
 
-On HCC-TACE-Seg HCC_063, restoring completed strips of scores reduced the peak
-host score allocation by 438 MB (17.9%) and the peak process footprint by
-463 MB. Inference and stitching took 0.65 s longer. Every compressed output
-mask matched the baseline byte for byte.
+On HCC-TACE-Seg HCC_063, restoring completed strips of scores reduced the peak host score allocation by 438 MB (17.9%) and the peak process footprint by 463 MB. Inference and stitching took 0.65 s longer. Every compressed output mask matched the baseline byte for byte.
 
 | HCC_063, 117 classes | Plane ring | Strip restoration |
 | --- | ---: | ---: |
@@ -15,43 +24,37 @@ mask matched the baseline byte for byte.
 | Inference and stitching (s) | 8.66 | 9.31 |
 | Full runner call (s) | 9.18 | 9.83 |
 
-The 512×512×99 CT resampled to 275×249×164 and required 18 windows of
-128³ voxels at 25% overlap. Each strip retains one extra row for
-interpolation. Once its last contributing patch and class block have arrived,
-the runner normalizes the completed planes, restores their labels and releases
-their backing pages. The FP32 additions for each voxel follow the original
-patch order. Score restoration uses strips on separable, unpadded grids when
-the classes span multiple projections and the row dimension spans multiple windows.
+How it works:
 
-The table gives medians of six alternating fresh-process pairs on an M5 Max
-(128 GB), with MLX 0.32.5, NumPy 2.5.4, baseline `1b55e80` and checkpoint
-`e6f4585`. The score measurement counts live FP32 accumulator storage.
-Process footprint comes from macOS `time -l`. The 96.9% paired ratios were
-0.932–0.940 for footprint and 1.068–1.083 for inference and stitching. All
-memory values in this table use decimal GB.
+- The 512×512×99 CT resampled to 275×249×164 and required 18 windows of 128³ voxels at 25% overlap.
+- Each strip retains one extra row for interpolation. Once its last contributing patch and class block have arrived, the runner normalizes the completed planes, restores their labels and releases their backing pages.
+- The FP32 additions for each voxel follow the original patch order.
+- Strips are used on separable, unpadded grids when the classes span multiple projections and the row dimension spans multiple windows.
 
-On a second CT, HCC_004, the 214×186×131 grid required eight patches. Strip
-restoration produced the same compressed mask as the plane ring. Stored MONAI
-fixtures also matched every FP32 score, including the shared halo rows.
+Measurement setup:
+
+- The table gives medians of six alternating fresh-process pairs on an M5 Max (128 GB), with MLX 0.32.5, NumPy 2.5.4, baseline `1b55e80` and checkpoint `e6f4585`.
+- The score measurement counts live FP32 accumulator storage. Process footprint comes from macOS `time -l`.
+- The 96.9% paired ratios were 0.932–0.940 for footprint and 1.068–1.083 for inference and stitching.
+
+Second CT: on HCC_004, the 214×186×131 grid required eight patches. Strip restoration produced the same compressed mask as the plane ring, and stored MONAI fixtures matched every FP32 score, including the shared halo rows.
 
 ## Automatic CT and MRI inference
 
-The automatic runner projects up to 64 classes at a time. Above its resident
-MLX allocations, it allows space for four full-resolution, 48-channel FP32
-feature maps, or six when the classes span multiple projections. MLX can wait
-for queued work to finish when it reaches this limit. The runner respects a
-caller's lower limit and restores the previous setting after inference. Score
-restoration keeps each class plane contiguous and accumulates the eight
-neighboring scores in their original FP32 order.
+The memory limit and score restoration lower peak footprint and MLX allocation on both Macs. Each cell shows before → after.
 
-On the M1 Max (64 GB), the baseline was review commit `b23cc9c`. On the
-M5 Max (128 GB), the baseline in the table also included fused decoder
-upsampling and class-block stitching. The M5 rows measure the additional
-effects of the memory limit and score restoration.
-Each value is the median of six alternating fresh-process runs per variant,
-after one warm-up pair. Both Macs ran MLX 0.32.4 and NumPy 2.5.4. Wall time includes
-starting Python and writing the NIfTI. Peak process footprint and peak MLX
-allocation use decimal GB.
+How it works:
+
+- The runner projects up to 64 classes at a time.
+- Above its resident MLX allocations, it allows space for four full-resolution, 48-channel FP32 feature maps, or six when the classes span multiple projections. MLX can wait for queued work to finish when it reaches this limit.
+- The runner respects a caller's lower limit and restores the previous setting after inference.
+- Score restoration keeps each class plane contiguous and accumulates the eight neighboring scores in their original FP32 order.
+
+Measurement setup:
+
+- Both Macs ran MLX 0.32.4 and NumPy 2.5.4. Each value is the median of six alternating fresh-process runs per variant, after one warm-up pair. Wall time includes starting Python and writing the NIfTI.
+- **M1 Max (64 GB) baseline:** review commit `b23cc9c`.
+- **M5 Max (128 GB) baseline:** also included fused decoder upsampling and class-block stitching, so the M5 rows measure the additional effects of the memory limit and score restoration.
 
 | Mac | Input | Wall time (s) | Inference and stitching (s) | Peak process footprint (GB) | Peak MLX allocation (GB) |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -62,21 +65,10 @@ allocation use decimal GB.
 | M5 Max | HCC_063 CT, 117 classes | 11.39 → 10.55 | 10.18 → 9.34 | 9.50 → 7.52 | 5.43 → 3.66 |
 | M5 Max | AMOS22 MRI, 50 classes | 10.07 → 10.31 | 9.18 → 9.42 | 12.14 → 7.97 | 10.03 → 5.22 |
 
-For the M5 rows above, the 96.9% paired wall-time ratio intervals for
-HCC_063 (0.895–0.983) and MRI (0.873–1.060) overlap the 2% minimum-effect
-band. A separate M5 MRI comparison against review commit `b23cc9c` reduced
-wall time from 11.38 to 9.60 s (paired ratio 0.817–0.856), inference and
-stitching from 10.53 to 8.76 s, and peak process footprint from 12.21 to
-7.60 GB. Peak MLX allocation fell from 10.03 to 5.22 GB.
-
-Each CT produced 28 byte-identical compressed NIfTI masks across both Macs,
-and the MRI produced 42, including warm-ups. The HCC_063 liver and spleen
-prompt matched the review output with both score and bundle restoration.
-The liver point prompt also matched byte for byte.
-
-In a single M1 Max HCC_063 run per setting, four feature maps used 6.79 GB
-and took 18.12 s. Six used 7.36 GB and took 16.81 s. On MRI, the four-map
-setting saved 2.51 GB at a cost of 0.30 s in the same screen.
+- **M5 wall time:** the 96.9% paired wall-time ratio intervals for HCC_063 (0.895–0.983) and MRI (0.873–1.060) overlap the 2% minimum-effect band.
+- **M5 MRI against review commit `b23cc9c`:** wall time 11.38 → 9.60 s (paired ratio 0.817–0.856), inference and stitching 10.53 → 8.76 s, peak process footprint 12.21 → 7.60 GB, peak MLX allocation 10.03 → 5.22 GB.
+- **Identical outputs:** each CT produced 28 byte-identical compressed NIfTI masks across both Macs, and the MRI produced 42, including warm-ups. The HCC_063 liver and spleen prompt matched the review output with both score and bundle restoration, and the liver point prompt also matched byte for byte.
+- **Four versus six feature maps** (single M1 Max HCC_063 run per setting): four used 6.79 GB and took 18.12 s, and six used 7.36 GB and took 16.81 s. On MRI, the four-map setting saved 2.51 GB at a cost of 0.30 s in the same screen.
 
 ## Preprocessing: 1.5 mm resampling
 
@@ -88,17 +80,13 @@ row-major to match the gather order. Output values are unchanged.
 | --- | ---: | ---: | --- |
 | 768 × 768 × 101 abdominal CT, bilinear resampling to 1.5 mm | 1251 ms | 685 ms | Median warm call, 6 alternating fresh-process rounds of 3 warm calls each; paired sign interval ×0.31–0.64 (97%) |
 
-Measured on an Apple M5 Max (128 GB) with MLX 0.32.4 and NumPy 2.5.4.
-Preprocessed images and `Invertd` restorations are bit-identical to
-the previous implementation on this CT and on a 576 × 468 × 72 abdominal MRI.
+Setup: Apple M5 Max (128 GB), MLX 0.32.4, NumPy 2.5.4. Preprocessed images and `Invertd` restorations are bit-identical to the previous implementation on this CT and on a 576 × 468 × 72 abdominal MRI.
 
 ## Peak memory and score restoration
 
-Measured on an Apple M1 Max (64 GB) with macOS 27.2.1, MLX 0.32.4 and NumPy
-2.5.4 using six interleaved fresh-process rounds per input after a warm-up round.
-Wall time and peak process footprint come from `/usr/bin/time -l`. MLX peak and
-inference with stitching come from the runner. The table shows medians and uses
-decimal GB.
+The 1 GiB MLX cache limit accounts for most of the footprint reduction: 6.52 GB on the CT and 10.96 GB on the MRI. Each row adds a change to the one above it.
+
+Setup: Apple M1 Max (64 GB), macOS 27.2.1, MLX 0.32.4, NumPy 2.5.4, six interleaved fresh-process rounds per input after a warm-up round. Wall time and peak process footprint come from `/usr/bin/time -l`. MLX peak and inference with stitching come from the runner. The table shows medians.
 
 | Input and cumulative change | MLX peak (GB) | Process footprint (GB) | Wall time (s) | Inference and stitching (s) |
 | --- | ---: | ---: | ---: | ---: |
@@ -111,14 +99,9 @@ decimal GB.
 | Add a 1 GiB MLX cache limit | 10.03 | 11.98 | 18.96 | 17.88 |
 | Add separable-grid restoration tables | 10.03 | 11.97 | 18.69 | 17.62 |
 
-For each input, all 28 written NIfTI files, including warm-up outputs, were
-byte-identical. The host score ring occupied 2.45 GB for the 18-patch CT and
-1.19 GB for the eight-patch MRI in every variant. After inference with the
-patch references released, MLX retained 11.99 GB in free buffers for CT and
-20.51 GB for MRI. With the cache limit these fell to 1.23 GB and 1.86 GB
-respectively, reducing peak process footprint by 6.52 GB and 10.96 GB.
-MLX trims cached buffers during allocation, so the recorded cache after the
-last release can exceed the setting.
+- **Outputs:** for each input, all 28 written NIfTI files, including warm-up outputs, were byte-identical.
+- **Score ring:** the host score ring occupied 2.45 GB for the 18-patch CT and 1.19 GB for the eight-patch MRI in every variant.
+- **Free buffers:** after inference with the patch references released, MLX retained 11.99 GB for CT and 20.51 GB for MRI. With the cache limit these fell to 1.23 GB and 1.86 GB. MLX trims cached buffers during allocation, so the recorded cache after the last release can exceed the setting.
 
 Paired wall-time ratios compare each change against the preceding variant
 (96.9% intervals).

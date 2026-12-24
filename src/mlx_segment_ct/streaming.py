@@ -9,6 +9,7 @@ from itertools import groupby, pairwise, product
 from math import prod
 from mmap import mmap
 from typing import TYPE_CHECKING, cast
+from warnings import warn
 
 import numpy as np
 
@@ -24,8 +25,6 @@ from mlx_segment_ct._types import (
 if TYPE_CHECKING:
     from medmlx_core.typing import IndexedUpdates, MlxRuntime
     from mlx.core import array
-
-_METAL_SLAB_MAX_BYTES = 4 * 1024**3
 
 
 def label_dtype(class_ids: Sequence[int]) -> type[np.uint8] | type[np.uint16]:
@@ -280,6 +279,45 @@ def _iter_validated_blocks[ArrayT: ArrayValue](
         raise ValueError("NV patch output does not match its admitted channel/spatial shape")
 
 
+def device_max_buffer_bytes(mx: object) -> int | None:
+    """The largest single buffer the GPU can allocate, or ``None`` when MLX does not report it."""
+    info = getattr(mx, "device_info", None)
+    if not callable(info):
+        return None
+    value = cast("dict[str, object]", info()).get("max_buffer_length")
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def metal_slab_decision(
+    mx: object,
+    slab_bytes: int,
+    *,
+    reduce_labels: bool = True,
+    has_finalized: bool = False,
+    has_strips: bool = False,
+) -> tuple[bool, str]:
+    """Choose the ring reduction path and name it: ``"metal"`` or ``"host:<reason>"``.
+
+    The Metal kernels index with 64-bit offsets, so the only size limit is that
+    the score slab is one MLX buffer, bounded by the device's
+    ``max_buffer_length``. Larger slabs take the host path.
+    """
+    if not reduce_labels:
+        return False, "host:labels_not_reduced"
+    if has_finalized:
+        return False, "host:finalized_scores"
+    if has_strips:
+        return False, "host:score_strips"
+    if not hasattr(mx, "fast"):
+        return False, "host:no_metal_kernels"
+    limit = device_max_buffer_bytes(mx)
+    if limit is None:
+        return False, "host:device_buffer_limit_unavailable"
+    if slab_bytes > limit:
+        return False, "host:slab_exceeds_device_buffer"
+    return True, "metal"
+
+
 def uses_metal_slab(
     mx: object,
     slab_bytes: int,
@@ -289,13 +327,13 @@ def uses_metal_slab(
     has_strips: bool = False,
 ) -> bool:
     """True when pure Metal ring reduction applies without copying float32 scores to CPU."""
-    return (
-        reduce_labels
-        and not has_finalized
-        and not has_strips
-        and hasattr(mx, "fast")
-        and slab_bytes <= _METAL_SLAB_MAX_BYTES
-    )
+    return metal_slab_decision(
+        mx,
+        slab_bytes,
+        reduce_labels=reduce_labels,
+        has_finalized=has_finalized,
+        has_strips=has_strips,
+    )[0]
 
 
 def _stream_scores_metal(
@@ -548,13 +586,27 @@ def stream_scores[ArrayT: ArrayValue](
     ]
     labels = np.empty(padded, dtype=label_dtype(class_ids)) if reduce_labels else None
     slab_bytes = depth * channels * padded[1] * padded[2] * 4
-    if labels is not None and uses_metal_slab(
+    use_metal, path = metal_slab_decision(
         mx,
         slab_bytes,
         reduce_labels=reduce_labels,
         has_finalized=finalized is not None,
         has_strips=bool(score_strips),
-    ):
+    )
+    if metrics is not None:
+        metrics.update(
+            label_reduction_path=path,
+            score_slab_bytes=slab_bytes,
+            device_max_buffer_bytes=device_max_buffer_bytes(mx),
+        )
+    if path == "host:slab_exceeds_device_buffer":
+        warn(
+            f"Score slab of {slab_bytes} bytes exceeds the device's largest buffer; "
+            "label reduction runs on the host, which is slower",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    if labels is not None and use_metal:
         _stream_scores_metal(
             raw,
             cast("CoordinatePredictor[array]", predictor),
