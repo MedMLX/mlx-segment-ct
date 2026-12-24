@@ -6,7 +6,7 @@ Real-CT fixtures for the runner and CTMR preprocessing tests.
 - **CTMR cases:** real CT crops with controlled affine geometry exercise orientation and resampling, including the large percentile path.
 - **Geometry cases:** the corresponding liver and tumor masks, with codes 3 and 5 assigned to exercise label restoration. These codes are test values, not the bundle's anatomical label definitions. The same controlled geometry is applied to each CT and mask crop after their source grids are checked.
 
-Record the image-bearing references with MONAI 1.6.0 and Torch on CPU:
+Record the image-bearing references with MONAI 1.6.0 and Torch 2.14.1 on CPU (older Torch rounds percentiles differently):
 
 ```sh
 python scripts/record_ctmr_reference.py --ct PATH_TO_HCC_063_CT

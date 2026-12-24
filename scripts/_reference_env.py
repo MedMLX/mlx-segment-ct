@@ -156,6 +156,10 @@ def vista_transforms() -> VistaTransformsApi:
 
 
 def monai_version_string() -> str:
+    """Return MONAI's version after checking Torch, whose quantile rounding changed in 2.14."""
+    torch_version = cast(str, import_module("torch").__version__).partition("+")[0]
+    if torch_version != "2.14.1":
+        raise RuntimeError(f"Expected Torch 2.14.1, got {torch_version}")
     return cast(str, import_module("monai").__version__)
 
 
