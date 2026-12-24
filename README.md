@@ -7,7 +7,7 @@ Segment CT or MRI by structure name or automatically. VISTA-3D also accepts clic
 [![PyPI](https://img.shields.io/pypi/v/mlx-segment-ct)](https://pypi.org/project/mlx-segment-ct/)
 [![Python](https://img.shields.io/pypi/pyversions/mlx-segment-ct)](https://pypi.org/project/mlx-segment-ct/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/mlx-segment-ct.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/mlx-segment-ct/blob/v0.5.0/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/mlx-segment-ct/blob/v0.6.0/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/vista3d-ct-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -34,7 +34,7 @@ Segment CT or MRI by structure name or automatically. VISTA-3D also accepts clic
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "mlx-segment-ct>=0.5.0"
+uv pip install "mlx-segment-ct>=0.6.0"
 ```
 
 The package provides `load_model`, the `mlx-segment-ct` CLI, automatic NIfTI unit conversion, default `model="mlx-segment-ct"` and `source-fp32` precision naming.
@@ -217,4 +217,4 @@ medmlx describe mlx-segment-ct
 
 ## License
 
-[Apache-2.0](https://github.com/MedMLX/mlx-segment-ct/blob/v0.5.0/LICENSE). See [third-party notices](https://github.com/MedMLX/mlx-segment-ct/blob/v0.5.0/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms.
+[Apache-2.0](https://github.com/MedMLX/mlx-segment-ct/blob/v0.6.0/LICENSE). See [third-party notices](https://github.com/MedMLX/mlx-segment-ct/blob/v0.6.0/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms.
