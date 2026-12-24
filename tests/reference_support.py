@@ -78,7 +78,13 @@ def load_fixture(name: str) -> tuple[NumericFixtures, FixtureMetadata]:
                 str(Path(__file__).resolve().parents[1] / "work/real-reference"),
             )
         )
-        with np.load(root / f"{name}.npz", allow_pickle=False) as archive:
+        path = root / f"{name}.npz"
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"{path} is missing. Record it with the scripts/record_*.py commands in "
+                "the real-CT fixture README"
+            )
+        with np.load(path, allow_pickle=False) as archive:
             arrays.update(cast("NumericFixtures", dict(archive)))
         real_info = cast("FixtureMetadata", json.loads(str(arrays.pop("real_metadata"))))
         assert real_info["monai_version"] == "1.6.0"
