@@ -71,7 +71,7 @@ def point_based_window_inferer[ArrayT: ArrayValue](
     """Port MONAI 1.6.0's single-object point inferer in its original loop order.
 
     Predictor takes MLX patches and NumPy prompt/mask geometry. Result is host
-    FP32 NCDHW. Previous masks and inputs are copied before any window mutation.
+    FP32 NCDHW. Padding copies previous masks and inputs before any window mutation.
     Padding is constant zero, coverage is binary (overlaps sum, not average),
     and untouched voxels keep previous logits, or NaN when no previous mask.
     Only array data is returned; affine/meta restoration belongs to the caller.
@@ -109,10 +109,10 @@ def point_based_window_inferer[ArrayT: ArrayValue](
 
         mx = cast("ArrayBoundary[ArrayT]", import_mlx())
     # ``pad`` is in torch ``F.pad`` order (last axis first), as in MONAI: [z, y, x] pairs.
-    image, pad = _pad_previous_mask(inputs.copy(), roi_size)
+    image, pad = _pad_previous_mask(inputs, roi_size)
     points = point_coords + np.array([pad[-2], pad[-4], pad[-6]], dtype=point_coords.dtype)
     previous = (
-        _pad_previous_mask(np.asarray(prev_mask).copy(), roi_size)[0]
+        _pad_previous_mask(np.asarray(prev_mask), roi_size)[0]
         if prev_mask is not None
         else None
     )
