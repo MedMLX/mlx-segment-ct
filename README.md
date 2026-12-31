@@ -43,7 +43,7 @@ installs the `mlx-segment-ct` command.
 ## Run
 
 ```python
-from mlx_segment_ct import load_model, run
+from mlx_segment_ct import run
 
 run(image_path="ct.nii.gz", output_dir="all")
 run(image_path="ct.nii.gz", output_dir="organs", classes="liver, spleen")
@@ -52,10 +52,6 @@ run(
     points=[[40, 50, 30], [44, 51, 30]], point_labels=[1, 0],
 )
 run(model="mlx-segment-ctmr", image_path="mri.nii.gz", output_dir="mri_all")
-
-with load_model() as vista:
-    vista.run(image_path="ct1.nii.gz", output_dir="out1", classes="liver")
-    vista.run(image_path="ct2.nii.gz", output_dir="out2", classes="liver")
 ```
 
 ```sh
@@ -65,6 +61,22 @@ mlx-segment-ct labels --model mlx-segment-ct
 
 The click coordinates are examples: use `(x, y, z)` voxels inside your image and its
 preprocessed foreground crop. `1` includes a point; `0` excludes it.
+
+### Load VISTA-3D once to segment several CT scans
+
+Install `mlx-segment-ct` as shown above and give each CT NIfTI its own output
+directory. `load_model()` downloads the default CT weights on first use.
+For local weights, pass `weights_path` to `load_model`. Each `vista.run`
+reuses the network and writes `mask.nii.gz` in that scan's directory.
+Leaving the `with` block releases the model.
+
+```python
+from mlx_segment_ct import load_model
+
+with load_model() as vista:
+    vista.run(image_path="ct1.nii.gz", output_dir="out1", classes="liver")
+    vista.run(image_path="ct2.nii.gz", output_dir="out2", classes="liver")
+```
 
 ### Models and weights
 
@@ -176,9 +188,10 @@ Both agree on a 1.5 mm source.
 
 ### Python API
 
-The [Python API reference](https://github.com/MedMLX/mlx-segment-ct/blob/main/docs/api.md) lists every
-argument of `run` and `load_model`, and covers the array functions for point prompts,
-corrections and automatic scores.
+The [Python API reference](https://github.com/MedMLX/mlx-segment-ct/blob/main/docs/api.md) lists
+the arguments for `run` and `load_model`. The [point prompt example](https://github.com/MedMLX/mlx-segment-ct/blob/main/docs/api.md#point-prompts-on-arrays)
+shows how to transform a click, call [`interactive_logits`](https://github.com/MedMLX/mlx-segment-ct/blob/main/docs/api.md#interactive_logits)
+and save the raw scores for a correction.
 
 ## Use with MedMLX
 
