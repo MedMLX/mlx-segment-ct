@@ -31,6 +31,9 @@ Segment CT or MRI by structure name or automatically. VISTA-3D also accepts clic
 
 ## Install
 
+Use Python 3.13 or 3.14 on an Apple Silicon Mac with Metal. In a fresh project folder,
+create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started/installation/).
+
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
@@ -197,9 +200,20 @@ and save the raw scores for a correction.
 
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `mlx-segment-ct` and `mlx-segment-ctmr` from an MCP client. Weights download on first use.
 
+For the CLI and MCP server, install the `segment` group in an isolated tool
+environment. Skip the install if you already have `medmlx[all,mcp]`.
+
 ```sh
-uv tool install --python 3.13 "medmlx[all,mcp]"
+uv tool install --python 3.13 "medmlx[segment,mcp]>=0.17.0"
+medmlx doctor mlx-segment-ct
 medmlx describe mlx-segment-ct
+```
+
+Open `outputs/cli-organs/mask.nii.gz` over the input CT to check both organs.
+
+```sh
+medmlx run mlx-segment-ct image_path=ct.nii.gz 'classes=liver, spleen' \
+  output_dir=outputs/cli-organs
 ```
 
 ## License
