@@ -12,8 +12,7 @@ from medmlx_core.nax_conv import (
     PackedWeightCache,
     nax_available,
     nax_conv3d,
-    nax_conv3d_beneficial,
-    nax_eligible,
+    nax_conv3d_suitable,
 )
 from medmlx_core.precision import Float32Operators
 from medmlx_core.small_channel_conv import small_channel_conv3d, small_channel_conv3d_eligible
@@ -101,48 +100,20 @@ class FeatureModel:
     ) -> array:
         weight = self.weights[f"{prefix}.weight"]
         bias = self.weights.get(f"{prefix}.bias")
-        if bias is None:
-            bias = self._zero_bias(int(weight.shape[0]))
-        if self.precision == "fast-fp16":
-            x_in = x if x.dtype == self.mx.float16 else x.astype(self.mx.float16)
-            res_in = (
-                None
-                if residual is None
-                else (
-                    residual
-                    if residual.dtype == self.mx.float16
-                    else residual.astype(self.mx.float16)
-                )
-            )
-            packed = self._packed_cache.get(
-                weight, layout="ncdhw", dtype=self.mx.float16, mx=self.mx
-            )
-            out = nax_conv3d(
-                x_in,
-                packed,
-                bias,
-                layout="ncdhw",
-                stride=stride,
-                affine=affine,
-                activation=activation,
-                leaky_slope=leaky_slope,
-                residual=res_in,
-                mx=self.mx,
-            )
-            return out.astype(self.mx.float32) if cast_output_fp32 else out
-        packed = self._packed_cache.get(weight, layout="ncdhw", mx=self.mx)
-        return nax_conv3d(
-            x,
-            packed,
-            bias,
+        dtype = self.mx.float16 if self.precision == "fast-fp16" else x.dtype
+        out = nax_conv3d(
+            x.astype(dtype),
+            self._packed_cache.get(weight, layout="ncdhw", dtype=dtype, mx=self.mx),
+            self._zero_bias(int(weight.shape[0])) if bias is None else bias,
             layout="ncdhw",
             stride=stride,
             affine=affine,
             activation=activation,
             leaky_slope=leaky_slope,
-            residual=residual,
+            residual=None if residual is None else residual.astype(dtype),
             mx=self.mx,
         )
+        return out.astype(self.mx.float32) if cast_output_fp32 else out
 
     def validate_image(self, image: ArrayValue) -> None:
         """Raise ``ValueError`` unless ``image`` is one float32 ``(1, 1, D, H, W)`` volume.
@@ -215,14 +186,10 @@ class FeatureModel:
         """Pre-activation residual block: (InstanceNorm, ReLU, conv) twice, added to ``x``."""
         if self._use_nax:
             channels = int(x.shape[1])
-            spatial = (int(x.shape[2]), int(x.shape[3]), int(x.shape[4]))
-            dtype_bits = 16 if self.precision == "fast-fp16" else 32
-            if native_group_norm_eligible(x, channels) and nax_conv3d_beneficial(
-                spatial, channels, channels, fused=True, dtype_bits=dtype_bits
+            x_in = x.astype(self.mx.float16) if self.precision == "fast-fp16" else x
+            if native_group_norm_eligible(x, channels) and nax_conv3d_suitable(
+                x_in, self.weights[f"{prefix}.conv1.weight"], fused=True, mx=self.mx
             ):
-                x_in = (
-                    x if x.dtype == self.mx.float16 else x.astype(self.mx.float16)
-                ) if self.precision == "fast-fp16" else x
                 x_contig = self.mx.contiguous(x_in)
                 affine1 = group_norm_affine(
                     x_contig,
@@ -276,16 +243,11 @@ class FeatureModel:
         added after the second norm and before its activation."""
         if self._use_nax:
             channels = int(x.shape[1])
-            spatial = (int(x.shape[2]), int(x.shape[3]), int(x.shape[4]))
-            dtype_bits = 16 if self.precision == "fast-fp16" else 32
-            if native_group_norm_eligible(x, channels) and nax_conv3d_beneficial(
-                spatial, channels, channels, fused=True, dtype_bits=dtype_bits
+            x_in = x.astype(self.mx.float16) if self.precision == "fast-fp16" else x
+            weight = self.weights[f"{prefix}.conv1.conv.weight"]
+            if native_group_norm_eligible(x, channels) and nax_conv3d_suitable(
+                x_in, weight, fused=True, mx=self.mx
             ):
-                x_in = (
-                    (x if x.dtype == self.mx.float16 else x.astype(self.mx.float16))
-                    if self.precision == "fast-fp16"
-                    else x
-                )
                 x_contig = self.mx.contiguous(x_in)
                 ones = self._ones_weight(channels)
                 zeros = self._zero_bias(channels)
@@ -312,9 +274,7 @@ class FeatureModel:
                     output_dtype=out_dtype,
                     mx=self.mx,
                 )
-            if nax_conv3d_beneficial(
-                spatial, channels, channels, fused=False, dtype_bits=dtype_bits
-            ):
+            if nax_conv3d_suitable(x_in, weight, mx=self.mx):
                 y = self.norm(
                     self._nax_conv(self.mx.contiguous(x), f"{prefix}.conv1.conv"),
                     None,
@@ -384,20 +344,13 @@ class FeatureModel:
                 if not cast_output_fp32 and self.precision == "fast-fp16"
                 else out
             )
-        if self._use_nax and padding == 1 and nax_eligible(weight, layout="ncdhw"):
-            spatial = (int(x.shape[2]), int(x.shape[3]), int(x.shape[4]))
-            in_channels, out_channels = int(weight.shape[1]), int(weight.shape[0])
-            dtype_bits = 16 if self.precision == "fast-fp16" else 32
-            if stride == 2 or nax_conv3d_beneficial(
-                spatial,
-                in_channels,
-                out_channels,
-                stride=stride,
-                fused=False,
-                dtype_bits=dtype_bits,
-            ):
+        if self._use_nax and padding == 1:
+            x_in = x.astype(self.mx.float16) if self.precision == "fast-fp16" else x
+            # ``fused`` is what lets a stride-2 convolution run on NAX. This network
+            # sends its unfused ones there too.
+            if nax_conv3d_suitable(x_in, weight, stride=stride, fused=stride == 2, mx=self.mx):
                 return self._nax_conv(
-                    x, prefix, stride=stride, cast_output_fp32=cast_output_fp32
+                    x_in, prefix, stride=stride, cast_output_fp32=cast_output_fp32
                 )
         x_fp32 = x if x.dtype == self.mx.float32 else x.astype(self.mx.float32)
         out = self.operators.conv(x_fp32, weight, bias, padding=padding, stride=stride)

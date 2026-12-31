@@ -14,7 +14,9 @@ from typing import TYPE_CHECKING, Protocol, cast
 import numpy as np
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.files import publish
+from medmlx_core.loaded_model import LoadedModel
 from medmlx_core.outputs import artifact
+from medmlx_core.precision_tiers import parse_precision
 from medmlx_core.typing import MlxRuntime
 from medmlx_core.weights import load_tensors, weights_file, weights_revision
 
@@ -36,13 +38,13 @@ from mlx_segment_ct._validation import (
     AUTOMATIC_WEIGHTS,
     CORRECTION_WEIGHTS,
     CTMR_ROI_SIZE,
+    PRECISIONS,
     ROI_SIZE,
     SOURCE_REVISION,
     ValidatedRequest,
     bundle_settings,
     previous_logits,
     validate_checkpoint,
-    validate_precision,
     validate_run_inputs,
 )
 from mlx_segment_ct.labels import (
@@ -85,12 +87,15 @@ class TensorLoader(Protocol):
         ...
 
 
-class Vista3dModel:
+class Vista3dModel(LoadedModel["dict[str, array]"]):
     """Reusable VISTA-3D model keeping weights and compiled heads loaded across runs.
 
     Use :func:`load_model` to construct an instance or use a ``with`` block so
-    cached MLX weights and compiled buffers are released on exit.
+    cached MLX weights and compiled buffers are released on exit. ``network`` is
+    the automatic checkpoint's tensors; each set of classes builds its own head.
     """
+
+    label = "Vista3dModel"
 
     def __init__(
         self,
@@ -109,7 +114,7 @@ class Vista3dModel:
         if not isinstance(cast("object", interactive), bool):
             raise InvalidInputError("NV-Segment-CT interactive must be true or false")
         checkpoint = validate_checkpoint(model)
-        validated_precision = validate_precision(precision)
+        validated_precision: Precision = parse_precision(precision, PRECISIONS)
         automatic_file = weights_file(model, weights_path, AUTOMATIC_WEIGHTS)
         weights_dir = automatic_file.parent
         if interactive:
@@ -121,19 +126,18 @@ class Vista3dModel:
         self.weights_dir: Path = weights_dir
         self.weights_revision: str | None = weights_revision(weights_dir)
         self.precision: Precision = validated_precision
-        self._mx: MlxRuntime = mx
         self._tensor_loader: TensorLoader = tensor_loader
-        self._closed = False
         self._automatic_cache: dict[tuple[int, ...], AutomaticModel] = {}
         self._point_weights: dict[str, array] | None = None
         self._point_model: PointModel | None = None
-        self._automatic_weights: dict[str, array] | None = tensor_loader(
+        automatic_weights = tensor_loader(
             automatic_file,
             model_id=model,
             label=checkpoint,
             shapes=required_shapes(),
         )
-        mx.eval(self._automatic_weights)
+        mx.eval(automatic_weights)
+        super().__init__(automatic_weights, mx)
         if interactive:
             self._ensure_point_model()
 
@@ -146,7 +150,7 @@ class Vista3dModel:
                 self._mx,
                 self.weights_dir,
                 include_automatic=True,
-                automatic_weights=self._automatic_weights,
+                automatic_weights=self._network,
                 tensor_loader=self._tensor_loader,
             )
             self._point_weights = weights
@@ -171,8 +175,7 @@ class Vista3dModel:
     ) -> RunResult:
         """Segment one scan or perform a point correction using the loaded model weights."""
         started = time.perf_counter()
-        if self._closed or self._automatic_weights is None:
-            raise RuntimeError("Vista3dModel is closed")
+        automatic_weights = self.network
         validated = validate_run_inputs(
             model=self.model,
             image_path=image_path,
@@ -197,7 +200,7 @@ class Vista3dModel:
             started,
             modality,
             tensor_loader=self._tensor_loader,
-            automatic_weights=self._automatic_weights,
+            automatic_weights=automatic_weights,
             automatic_cache=self._automatic_cache,
             point_provider=self._ensure_point_model,
             cached_revision=self.weights_revision,
@@ -206,24 +209,10 @@ class Vista3dModel:
     def close(self) -> None:
         """Release loaded weights, cached heads, and clear unused MLX buffers."""
         with _INFERENCE_LOCK:
-            if self._closed:
-                return
-            self._closed = True
             self._automatic_cache.clear()
             self._point_model = None
             self._point_weights = None
-            self._automatic_weights = None
-            clear_cache = getattr(self._mx, "clear_cache", None)
-            if callable(clear_cache):
-                clear_cache()
-
-    def __enter__(self) -> Vista3dModel:
-        """Return this model for a ``with`` block that closes it on exit."""
-        return self
-
-    def __exit__(self, *args: object) -> None:
-        """Release model resources."""
-        self.close()
+            super().close()
 
 
 def run_once(

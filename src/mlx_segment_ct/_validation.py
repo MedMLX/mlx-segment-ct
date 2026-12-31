@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, cast, overload
 import numpy as np
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.files import input_file, output_targets
+from medmlx_core.precision_tiers import parse_precision
 
 from mlx_segment_ct._types import (
     Checkpoint,
@@ -69,15 +70,6 @@ def validate_checkpoint(model: object) -> Checkpoint:
     return checkpoint
 
 
-def validate_precision(precision: object) -> Precision:
-    """Validate and return a VISTA-3D precision mode."""
-    if not isinstance(precision, str) or precision not in PRECISIONS:
-        raise InvalidInputError(
-            f"NV-Segment-CT precision must be one of {', '.join(PRECISIONS)}"
-        )
-    return precision
-
-
 def validate_restoration(restoration: object) -> Restoration:
     """Validate and return a VISTA-3D restoration mode."""
     if not isinstance(restoration, str) or restoration not in RESTORATIONS:
@@ -112,7 +104,7 @@ def validate_arguments(
     checkpoint = validate_checkpoint(model)
     prompt, label_prompt = _classes(classes)
     validated_restoration = validate_restoration(restoration)
-    validated_precision = validate_precision(precision)
+    validated_precision: Precision = parse_precision(precision, PRECISIONS)
     rules = label_rules(checkpoint)
     if modality is not None and not isinstance(cast("object", modality), str):
         raise InvalidInputError("NV-Segment-CT modality must be a string")

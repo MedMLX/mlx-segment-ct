@@ -147,6 +147,10 @@ class HostArrays:
         pass
 
     @staticmethod
+    def clear_cache() -> None:
+        """Hold no buffers to free."""
+
+    @staticmethod
     def set_cache_limit(_limit: int) -> int:
         """Host arrays have no MLX free-buffer cache."""
         return 0
