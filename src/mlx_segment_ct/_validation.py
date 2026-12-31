@@ -13,6 +13,7 @@ import numpy as np
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.files import input_file, output_targets
 from medmlx_core.precision_tiers import parse_precision
+from medmlx_core.volumes import inspect_volume
 
 from mlx_segment_ct._types import (
     Checkpoint,
@@ -54,6 +55,7 @@ CTMR_ROI_SIZE = (192, 192, 128)
 class ValidatedRequest:
     """Validated inputs and output destination for one VISTA-3D run."""
 
+    model: ModelId
     image_file: Path
     previous_file: Path | None
     destination: Path
@@ -158,6 +160,11 @@ def validate_run_inputs(
         restoration=restoration,
     )
     image_file = _nifti_file(image_path, "image_path")
+    volume = inspect_volume(image_file, allow_singleton_channel=True)
+    if isinstance(plan, InteractivePrompt):
+        clicks, _ = plan.arrays()
+        if ((clicks < 0) | (clicks >= np.asarray(volume.shape))).any():
+            raise InvalidInputError("Interactive click is outside the original CT voxel grid")
     previous_file = None
     if previous_logits_path is not None:
         previous_file = Path(previous_logits_path).expanduser().absolute()
@@ -168,6 +175,7 @@ def validate_run_inputs(
         output_dir, {"mask": MASK_FILENAME}, overwrite=overwrite, inputs=sources
     )["mask"]
     return ValidatedRequest(
+        model=model,
         image_file=image_file,
         previous_file=previous_file,
         destination=destination,

@@ -33,8 +33,7 @@ from mlx_segment_ct._types import (
     ArrayValue,
     CoordinatePredictor,
     HostArray,
-    Metrics,
-    RollingMetricsBuilder,
+    RollingMetrics,
 )
 from mlx_segment_ct.bundle_transforms import (
     load_volume,
@@ -66,6 +65,7 @@ if TYPE_CHECKING:
         RawRunner,
         RequestsMetadata,
         SegmentMetadata,
+        StandInRuntime,
     )
 
 GEOMETRIES = (
@@ -133,7 +133,7 @@ def stand_ins(monkeypatch: pytest.MonkeyPatch) -> None:
         *,
         overlap: float = 0.25,
         finalized: Callable[[int, HostArray, HostArray], None] | None = None,
-        metrics: Metrics | RollingMetricsBuilder | None = None,
+        metrics: RollingMetrics | None = None,
     ) -> HostArray:
         return rolling_logits(
             inputs,
@@ -574,7 +574,7 @@ def test_segment_restoration_selects_strips_or_metal_slab(
         overlap: float = 0.25,
         weight: ArrayValue | None = None,
         finalized: Callable[[int, HostArray, HostArray], None] | None = None,
-        metrics: Metrics | RollingMetricsBuilder | None = None,
+        metrics: RollingMetrics | None = None,
         mx: ArrayBoundary[array] | None = None,
         reduce_labels: bool = False,
         score_strips: Sequence[tuple[slice, Callable[[int, HostArray], None]]] = (),
@@ -633,7 +633,7 @@ def test_streamed_score_labels_preserve_coverage_ties_and_small_positive_scores(
     scores[3, 0, 14] = np.nextafter(np.float32(0), np.float32(1))
     scores[:, :, 20] = 1
     axes = (np.array([0, 0.5, 1]), np.arange(88), np.arange(88))
-    grid = RestorationGrid((3, 88, 88), np.eye(4), (2, 88, 88), (2, 88, 88), None, np.eye(4), axes)
+    grid = RestorationGrid((3, 88, 88), np.eye(4), (2, 88, 88), np.eye(4), axes)
     restorer = ScoreRestorer(grid, ids.astype(int).tolist())
     restorer.add_plane(0, scores[:, 0])
     restorer.add_plane(1, scores[:, 1])
@@ -674,6 +674,17 @@ def test_default_model_precision_and_session_reuse(
     assert medmlx.MODEL.get("cohort") == "mlx_segment_ct.medmlx:load_model"
     assert medmlx.CTMR_MODEL.get("cohort") == "mlx_segment_ct.medmlx:load_model"
 
+    built: list[tuple[int, ...]] = []
+
+    class CountedModel(AutomaticModelStand[HostArray, type[np.float32]]):
+        def __init__(
+            self, weights: object, class_ids: Sequence[int], *,
+            mx: StandInRuntime[HostArray, type[np.float32]], **kwargs: object,
+        ) -> None:
+            built.append(tuple(class_ids))
+            super().__init__(weights, class_ids, mx=mx)
+
+    monkeypatch.setattr("mlx_segment_ct.mlx_network.AutomaticModel", CountedModel)
     load_calls = 0
 
     def counting_loader(path: Path, **kwargs: object) -> dict[str, HostArray]:
@@ -714,6 +725,10 @@ def test_default_model_precision_and_session_reuse(
             classes=case["label_prompt"],
             restoration="bundle",
         )
+        changed = session.run(
+            image_path=source, output_dir=tmp_path / "changed", classes=[3], restoration="bundle"
+        )
+        assert changed["details"].get("label_prompt") == [3]
         second = session.run(
             image_path=str(source),
             output_dir=str(tmp_path / "cohort_2"),
@@ -721,6 +736,7 @@ def test_default_model_precision_and_session_reuse(
             restoration="bundle",
         )
     assert load_calls == 2
+    assert len(built) == 2  # One one-shot model and one across all session prompts.
     assert_saved(Path(first["outputs"]["mask"]), data, "ras_ties::mask")
     assert_saved(Path(second["outputs"]["mask"]), data, "ras_ties::mask")
     with pytest.raises(RuntimeError, match="closed"):
@@ -744,3 +760,38 @@ def test_cli_labels_outputs_bundle_vocabularies(capsys: pytest.CaptureFixture[st
     assert ctmr_labels["0"] == "background"
     assert ctmr_labels["255"] == "Left-AnG---angular-gyrus"
     assert len(ctmr_labels) == len(CTMR_LABELS)
+
+
+@pytest.mark.parametrize("case", ["corrupt", "nonfinite", "4d"])
+def test_invalid_image_rejection_precedes_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(tmp_path / "empty"))
+    image = tmp_path / "invalid.nii.gz"
+    if case == "corrupt":
+        image.write_bytes(b"broken")
+    elif case == "nonfinite":
+        save_volume(image, np.full((5, 6, 7), np.nan, np.float32), np.eye(4))
+    else:
+        save_volume(image, np.ones((5, 6, 7, 2), np.float32), np.eye(4))
+
+    def unexpected(*args: object, **kwargs: object) -> NoReturn:
+        raise AssertionError("Invalid images must fail before weight resolution")
+
+    monkeypatch.setattr("mlx_segment_ct._runner.weights_file", unexpected)
+    with pytest.raises(InvalidInputError):
+        medmlx.run(image_path=image, output_dir=tmp_path / "out")
+
+
+def test_ctmr_correction_error_identifies_requested_checkpoint(
+    weights_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def reject_correction(path: Path, **kwargs: object) -> dict[str, HostArray]:
+        if path.name == medmlx.CORRECTION_WEIGHTS:
+            raise AssetNotReadyError(f"{kwargs['label']} setup {kwargs['model_id']}")
+        return {}
+
+    monkeypatch.setattr("medmlx_core.runtime.import_mlx", lambda: HostArrays)
+    monkeypatch.setattr(medmlx, "load_tensors", reject_correction)
+    with pytest.raises(AssetNotReadyError, match="NV-Segment-CTMR setup mlx-segment-ctmr"):
+        medmlx.load_model(model="mlx-segment-ctmr", weights_path=weights_dir, interactive=True)

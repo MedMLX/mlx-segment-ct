@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from os import PathLike
-from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, Required, TypedDict
+from typing import TYPE_CHECKING, Literal, Protocol, Required, TypedDict
 
 import numpy as np
 from medmlx_core.outputs import RunResult as _RunResult
@@ -49,7 +49,13 @@ type NumericInput = bool | int | float | ArrayValue | Sequence[NumericInput]
 type PatchCoordinates = Sequence[Sequence[slice]]
 
 
-class ArrayBoundary[ArrayT](Protocol):
+class DeviceBoundary(Protocol):
+    def device_info(self) -> Mapping[str, str | int]:
+        """Return the properties of the injected runtime's default device."""
+        ...
+
+
+class ArrayBoundary[ArrayT](DeviceBoundary, Protocol):
     @property
     def array(self) -> Callable[..., ArrayT]:
         """Return the array constructor for the injected runtime."""
@@ -87,18 +93,25 @@ class CoordinatePredictor[ArrayT](Protocol):
 
 
 class Metrics(TypedDict):
+    """Per-window seconds that point inference appends to."""
+
     patch_seconds: list[float]
-    padded_shape: NotRequired[list[int]]
-    padding: NotRequired[list[int]]
-    streaming_axis: NotRequired[int]
-    ring_depth: NotRequired[int]
-    predicted_accumulator_bytes: NotRequired[int]
-    count_buffer_bytes: NotRequired[int]
-    label_buffer_bytes: NotRequired[int]
-    accumulator_dtype: NotRequired[str]
-    label_reduction_path: NotRequired[str]
-    score_slab_bytes: NotRequired[int]
-    device_max_buffer_bytes: NotRequired[int | None]
+
+
+class RollingMetrics(TypedDict, total=False):
+    """Buffer sizes and the reduction path that rolling inference records."""
+
+    padded_shape: list[int]
+    padding: list[int]
+    streaming_axis: int
+    ring_depth: int
+    predicted_accumulator_bytes: int
+    count_buffer_bytes: int
+    label_buffer_bytes: int
+    accumulator_dtype: str
+    label_reduction_path: str
+    score_slab_bytes: int
+    device_max_buffer_bytes: int | None
 
 
 class OutputLabel(TypedDict):
@@ -117,7 +130,8 @@ class InteractiveParameters(TypedDict):
 
 
 class Details(TypedDict, total=False):
-    weights_revision: str | None
+    """What automatic or point inference records about one run."""
+
     mode: Required[str]
     label_prompt: list[int]
     label_names: list[str]
@@ -149,6 +163,12 @@ class Details(TypedDict, total=False):
     score_slab_bytes: int
     device_max_buffer_bytes: int | None
     modality: str
+
+
+class PublishedDetails(Details):
+    """``Details`` with the model, runtime and cost of the run."""
+
+    weights_revision: str | None
     checkpoint: str
     restoration: str
     backend: str
@@ -156,48 +176,8 @@ class Details(TypedDict, total=False):
     mlx_default_device: str
     precision: str
     source_revision: str
-    mlx_peak_memory_bytes: int | None
+    mlx_peak_memory_bytes: int
     elapsed_seconds: float
-
-
-class PublishedDetails(TypedDict, total=False):
-    weights_revision: str | None
-    mode: Required[str]
-    label_prompt: list[int]
-    label_names: list[str]
-    automatic_branch: bool
-    point_start: int
-    output_labels: Required[list[OutputLabel]]
-    points: list[list[float]]
-    point_labels: list[int]
-    effective_point_labels: list[int]
-    preprocessed_points: list[list[float]]
-    preprocessed_affine: list[list[float]]
-    preprocessed_shape: Required[list[int]]
-    output_shape: Required[list[int]]
-    output_dtype: Required[str]
-    algorithm: Required[str]
-    parameters: InteractiveParameters
-    patch_count: Required[int]
-    load_preprocess_seconds: Required[float]
-    inference_stitch_seconds: Required[float]
-    restore_save_seconds: Required[float]
-    class_ids: list[int]
-    roi_size: list[int]
-    overlap: float
-    blend_mode: str
-    padding_mode: str
-    padded_shape: list[int]
-    modality: str
-    checkpoint: Required[str]
-    restoration: Required[str]
-    backend: Required[str]
-    mlx_version: Required[str]
-    mlx_default_device: Required[str]
-    precision: Required[str]
-    source_revision: Required[str]
-    mlx_peak_memory_bytes: Required[int | None]
-    elapsed_seconds: Required[float]
 
 
 class Outputs(TypedDict):
@@ -225,21 +205,6 @@ class RunArguments(TypedDict, total=False):
     restoration: Restoration
 
 
-class RollingMetrics(TypedDict):
-    patch_seconds: list[float]
-    padded_shape: list[int]
-    padding: list[int]
-    streaming_axis: int
-    ring_depth: int
-    predicted_accumulator_bytes: int
-    count_buffer_bytes: int
-    label_buffer_bytes: int
-    accumulator_dtype: str
-    label_reduction_path: str
-    score_slab_bytes: int
-    device_max_buffer_bytes: int | None
-
-
 class SlidingWindowCall(Protocol):
     def __call__(
         self,
@@ -264,18 +229,3 @@ class SlidingWindowNamespace(Protocol):
     def sliding_window_inference(self) -> SlidingWindowCall:
         """Return the sliding-window inference callable."""
         ...
-
-
-class RollingMetricsBuilder(TypedDict):
-    patch_seconds: NotRequired[list[float]]
-    padded_shape: NotRequired[list[int]]
-    padding: NotRequired[list[int]]
-    streaming_axis: NotRequired[int]
-    ring_depth: NotRequired[int]
-    predicted_accumulator_bytes: NotRequired[int]
-    count_buffer_bytes: NotRequired[int]
-    label_buffer_bytes: NotRequired[int]
-    accumulator_dtype: NotRequired[str]
-    label_reduction_path: NotRequired[str]
-    score_slab_bytes: NotRequired[int]
-    device_max_buffer_bytes: NotRequired[int | None]

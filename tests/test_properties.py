@@ -30,9 +30,8 @@ from mlx_segment_ct._types import (
     ArrayBoundary,
     ArrayValue,
     HostArray,
-    Metrics,
     PatchCoordinates,
-    RollingMetricsBuilder,
+    RollingMetrics,
 )
 from mlx_segment_ct.bundle_transforms import monai_percentile
 from mlx_segment_ct.correction_inferer import point_based_window_inferer
@@ -179,7 +178,7 @@ def test_property_memory_and_cache_limits_restored(
         *,
         overlap: float = 0.25,
         finalized: Callable[[int, HostArray, HostArray], None] | None = None,
-        metrics: Metrics | RollingMetricsBuilder | None = None,
+        metrics: RollingMetrics | None = None,
     ) -> HostArray:
         labels = stream_scores(
             inputs,

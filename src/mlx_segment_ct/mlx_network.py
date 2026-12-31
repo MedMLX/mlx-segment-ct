@@ -369,7 +369,7 @@ class AutomaticModel(FeatureModel):
     """The pinned SegResNetDS2 auto branch and learned class head.
 
     ``class_ids`` are global label IDs whose class embeddings are evaluated once at
-    construction and define the output channel order.
+    construction and define the output channel order. ``select_classes`` replaces them.
     """
 
     def __init__(
@@ -382,8 +382,12 @@ class AutomaticModel(FeatureModel):
     ):
         """Initialize the automatic segmentation head for selected class IDs."""
         super().__init__(weights, mx=mx, branch="up_layers_auto", precision=precision)
+        self.select_classes(class_ids)
+
+    def select_classes(self, class_ids: Sequence[int]) -> None:
+        """Make ``class_ids`` the output channels, keeping the weights and packed kernels."""
         self.embedding = self.embed_classes(class_ids)
-        mx.eval(self.embedding)
+        self.mx.eval(self.embedding)
 
     def embed_classes(self, class_ids: Sequence[int]) -> array:
         """Evaluate the learned class-prompt path, including normalization and GELU."""
@@ -406,7 +410,7 @@ class AutomaticModel(FeatureModel):
     def __call__(self, image: array, class_ids: Sequence[int] | None = None) -> array:
         """Return logits; explicit class IDs recompute prompts on this invocation.
 
-        Omitting IDs uses the fixed prompts evaluated at construction. Comparisons
+        Omitting IDs uses the prompts evaluated by the last ``select_classes``. Comparisons
         with a runtime that accepts prompts per call must pass them here as well.
 
         ``image`` is float32 ``(1, 1, D, H, W)``. Class IDs index the 512-row class

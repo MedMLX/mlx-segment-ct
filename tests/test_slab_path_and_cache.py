@@ -16,17 +16,15 @@ if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
     from mlx.core import array
 
-    from mlx_segment_ct._types import CoordinatePredictor, RollingMetricsBuilder
+    from mlx_segment_ct._types import CoordinatePredictor, DeviceBoundary, RollingMetrics
 
 GIB = 1024**3
 
 
-def fake_device(max_buffer: object, *, fast: bool = True) -> object:
+def fake_device(max_buffer: int | None) -> DeviceBoundary:
     """A stand-in runtime exposing only what the decision reads."""
-    attrs: dict[str, object] = {"device_info": lambda: {"max_buffer_length": max_buffer}}
-    if fast:
-        attrs["fast"] = object()
-    return SimpleNamespace(**attrs)
+    info = {} if max_buffer is None else {"max_buffer_length": max_buffer}
+    return cast("DeviceBoundary", SimpleNamespace(device_info=lambda: info))
 
 
 @pytest.mark.parametrize(
@@ -56,8 +54,6 @@ def test_slab_decision_names_every_host_reason() -> None:
     assert streaming.metal_slab_decision(mx, 1, reduce_labels=False)[1] == "host:labels_not_reduced"
     assert streaming.metal_slab_decision(mx, 1, has_finalized=True)[1] == "host:finalized_scores"
     assert streaming.metal_slab_decision(mx, 1, has_strips=True)[1] == "host:score_strips"
-    no_fast = fake_device(1, fast=False)
-    assert streaming.metal_slab_decision(no_fast, 1)[1] == "host:no_metal_kernels"
 
 
 def synthetic_scores(roi: Sequence[int], channels: int) -> Callable[[array, object], array]:
@@ -75,12 +71,12 @@ def synthetic_scores(roi: Sequence[int], channels: int) -> Callable[[array, obje
 
 def run_stream(
     mx: MlxRuntime, monkeypatch: pytest.MonkeyPatch, limit: int | None
-) -> tuple[np.ndarray, RollingMetricsBuilder]:
+) -> tuple[np.ndarray, RollingMetrics]:
     if limit is not None:
         monkeypatch.setattr(mx, "device_info", lambda: {"max_buffer_length": limit}, raising=False)
     rng = np.random.default_rng(3)
     inputs = rng.standard_normal((1, 1, 14, 12, 12), dtype=np.float32)
-    metrics: RollingMetricsBuilder = {}
+    metrics: RollingMetrics = {}
     labels = streaming.stream_scores(
         inputs,
         cast("CoordinatePredictor[array]", synthetic_scores((8, 8, 8), 4)),

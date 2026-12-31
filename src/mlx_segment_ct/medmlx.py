@@ -15,7 +15,7 @@ from collections.abc import Mapping, Sequence
 from medmlx_core.declarations import EstimateImage, ModelDeclaration, physical_extent_mm
 from medmlx_core.weights import load_tensors
 
-from mlx_segment_ct._runner import Vista3dModel, load_model_for, run_once
+from mlx_segment_ct._runner import Vista3dModel, run_once
 from mlx_segment_ct._types import (
     Modality,
     ModelId,
@@ -142,7 +142,7 @@ def load_model(
         A loaded model whose ``run`` takes the same arguments as :func:`run`, except
         ``model``, ``weights_path`` and ``precision``.
     """
-    return load_model_for(
+    return Vista3dModel(
         model=model,
         weights_path=weights_path,
         precision=precision,

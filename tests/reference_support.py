@@ -135,6 +135,10 @@ class HostArrays:
     arange = staticmethod(np.arange)
 
     @staticmethod
+    def device_info() -> dict[str, str | int]:
+        return {}
+
+    @staticmethod
     def default_device() -> str:
         return "recorded CPU array boundary"
 

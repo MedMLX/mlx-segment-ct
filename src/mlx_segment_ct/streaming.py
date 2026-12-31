@@ -17,9 +17,9 @@ from mlx_segment_ct._types import (
     ArrayBoundary,
     ArrayValue,
     CoordinatePredictor,
+    DeviceBoundary,
     HostArray,
-    Metrics,
-    RollingMetricsBuilder,
+    RollingMetrics,
 )
 
 if TYPE_CHECKING:
@@ -227,7 +227,7 @@ class _StripScores:
 
 
 def _record_ring_metrics(
-    metrics: Metrics | RollingMetricsBuilder | None,
+    metrics: RollingMetrics | None,
     *,
     padded: tuple[int, ...],
     padding: list[int],
@@ -279,17 +279,14 @@ def _iter_validated_blocks[ArrayT: ArrayValue](
         raise ValueError("NV patch output does not match its admitted channel/spatial shape")
 
 
-def device_max_buffer_bytes(mx: object) -> int | None:
+def device_max_buffer_bytes(mx: DeviceBoundary) -> int | None:
     """The largest single buffer the GPU can allocate, or ``None`` when MLX does not report it."""
-    info = getattr(mx, "device_info", None)
-    if not callable(info):
-        return None
-    value = cast("dict[str, object]", info()).get("max_buffer_length")
-    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+    value = mx.device_info().get("max_buffer_length")
+    return value if isinstance(value, int) and value > 0 else None
 
 
 def metal_slab_decision(
-    mx: object,
+    mx: DeviceBoundary,
     slab_bytes: int,
     *,
     reduce_labels: bool = True,
@@ -308,8 +305,6 @@ def metal_slab_decision(
         return False, "host:finalized_scores"
     if has_strips:
         return False, "host:score_strips"
-    if not hasattr(mx, "fast"):
-        return False, "host:no_metal_kernels"
     limit = device_max_buffer_bytes(mx)
     if limit is None:
         return False, "host:device_buffer_limit_unavailable"
@@ -319,7 +314,7 @@ def metal_slab_decision(
 
 
 def uses_metal_slab(
-    mx: object,
+    mx: DeviceBoundary,
     slab_bytes: int,
     *,
     reduce_labels: bool = True,
@@ -348,7 +343,7 @@ def _stream_scores_metal(
     coverage: list[HostArray],
     transverse_coverage: HostArray,
     labels: HostArray,
-    metrics: Metrics | RollingMetricsBuilder | None,
+    metrics: RollingMetrics | None,
     mx: MlxRuntime,
 ) -> None:
     """Blend and reduce axis-0 ring slabs directly on Metal."""
@@ -474,7 +469,7 @@ def rolling_logits[ArrayT: ArrayValue](
     overlap: float = 0.25,
     weight: ArrayValue | None = None,
     finalized: Callable[[int, HostArray, HostArray], None] | None = None,
-    metrics: Metrics | RollingMetricsBuilder | None = None,
+    metrics: RollingMetrics | None = None,
     mx: ArrayBoundary[ArrayT] | None = None,
 ) -> HostArray:
     """Predict once per patch; return FP32 labels using an axis-0 score ring.
@@ -514,7 +509,7 @@ def stream_scores[ArrayT: ArrayValue](
     overlap: float = 0.25,
     weight: ArrayValue | None = None,
     finalized: Callable[[int, HostArray, HostArray], None] | None = None,
-    metrics: Metrics | RollingMetricsBuilder | None = None,
+    metrics: RollingMetrics | None = None,
     mx: ArrayBoundary[ArrayT] | None = None,
     reduce_labels: bool = False,
     score_strips: Sequence[tuple[slice, Callable[[int, HostArray], None]]] = (),

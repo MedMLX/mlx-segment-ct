@@ -159,7 +159,7 @@ class ScoreRestorer:
     def _separable_buckets(self) -> _AxisBuckets | None:
         """Keep one-dimensional maps when source axes stay independent through reorientation."""
         grid = self._grid
-        if grid.axis_indices is None and grid.theta is not None:
+        if grid.axis_indices is None and grid.resample_plan is not None:
             return None
         linear = np.abs(grid.to_preprocessed[:3, :3])
         if (

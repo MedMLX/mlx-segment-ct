@@ -149,8 +149,6 @@ class Preprocessed:
             source_shape=self.resampled.source_shape,
             affine=resampled_affine.copy() if plan is None else plan.affine,
             preprocessed_shape=_shape(self.image),
-            resampled_shape=self.cropped.source_shape,
-            theta=None if plan is None else plan.theta,
             to_preprocessed=to_preprocessed @ start,
             axis_indices=plan.axis_indices() if plan is not None and plan.separable else None,
             resample_plan=plan,
@@ -169,12 +167,10 @@ class RestorationGrid:
     source_shape: tuple[int, int, int]
     affine: DoubleArray  # the restored label map's affine, as ``invert`` returns it
     preprocessed_shape: tuple[int, int, int]
-    resampled_shape: tuple[int, int, int]
-    theta: DoubleArray | None  # None when MONAI skips resampling (identity grid)
     to_preprocessed: DoubleArray  # resampled index -> preprocessed index
     # Resampled (iz, iy, ix) per source d, h, w index when each depends on one axis.
     axis_indices: tuple[HostArray, HostArray, HostArray] | None = None
-    resample_plan: ResamplePlan | None = None
+    resample_plan: ResamplePlan | None = None  # None when MONAI skips resampling (identity grid)
 
     def coordinates(
         self, d: IntArray, h: IntArray, w: IntArray
@@ -189,18 +185,10 @@ class RestorationGrid:
         if self.axis_indices is not None:
             iz, iy, ix = self.axis_indices
             resampled = (iz[d], iy[h], ix[w])
-        elif self.theta is None:
+        elif self.resample_plan is None:
             resampled = (d.astype(np.float64), h.astype(np.float64), w.astype(np.float64))
         else:
-            plan = (
-                self.resample_plan
-                if self.resample_plan is not None
-                else ResamplePlan(
-                    self.theta, self.affine, self.resampled_shape, self.source_shape,
-                    "unfused-paired",
-                )
-            )
-            resampled = plan.source_indices(d, h, w)
+            resampled = self.resample_plan.source_indices(d, h, w)
         m = self.to_preprocessed
         p0, p1, p2 = (
             resampled[0] * m[row, 0] + resampled[1] * m[row, 1] + resampled[2] * m[row, 2]

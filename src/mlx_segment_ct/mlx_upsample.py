@@ -157,7 +157,6 @@ def _upsample_kernel(mx: MlxRuntime) -> _MetalKernel:
             output_names=["Y"],
             source=_SOURCE,
             header="#include <metal_simdgroup_matrix>\n#pragma clang fp contract(off)\n",
-            compile_options={"math_mode": "safe"},
         ),
     )
 

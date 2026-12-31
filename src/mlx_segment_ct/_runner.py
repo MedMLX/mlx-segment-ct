@@ -18,7 +18,8 @@ from medmlx_core.loaded_model import LoadedModel
 from medmlx_core.outputs import artifact
 from medmlx_core.precision_tiers import parse_precision
 from medmlx_core.typing import MlxRuntime
-from medmlx_core.weights import load_tensors, weights_file, weights_revision
+from medmlx_core.volumes import read_volume
+from medmlx_core.weights import cached_weights, load_tensors, weights_file, weights_revision
 
 from mlx_segment_ct._types import (
     Details,
@@ -31,7 +32,6 @@ from mlx_segment_ct._types import (
     PublishedDetails,
     Restoration,
     RollingMetrics,
-    RollingMetricsBuilder,
     RunResult,
 )
 from mlx_segment_ct._validation import (
@@ -52,7 +52,6 @@ from mlx_segment_ct.labels import (
     Prompt,
     class_ids_for_prompt,
     label_name,
-    label_rules,
 )
 
 if TYPE_CHECKING:
@@ -92,7 +91,7 @@ class Vista3dModel(LoadedModel["dict[str, array]"]):
 
     Use :func:`load_model` to construct an instance or use a ``with`` block so
     cached MLX weights and compiled buffers are released on exit. ``network`` is
-    the automatic checkpoint's tensors; each set of classes builds its own head.
+    the automatic checkpoint's tensors. Changing classes replaces only the embeddings.
     """
 
     label = "Vista3dModel"
@@ -122,7 +121,6 @@ class Vista3dModel(LoadedModel["dict[str, array]"]):
 
         mx = medmlx_runtime.import_mlx()
         self.model: ModelId = model
-        self._checkpoint = checkpoint
         self.weights_dir: Path = weights_dir
         self.weights_revision: str | None = weights_revision(weights_dir)
         self.precision: Precision = validated_precision
@@ -149,6 +147,7 @@ class Vista3dModel(LoadedModel["dict[str, array]"]):
             weights = _load_point_weights(
                 self._mx,
                 self.weights_dir,
+                model_id=self.model,
                 include_automatic=True,
                 automatic_weights=self._network,
                 tensor_loader=self._tensor_loader,
@@ -260,6 +259,10 @@ def run_once(
     )
     import medmlx_core.runtime as medmlx_runtime
 
+    if weights_path is None and cached_weights(model) is None:
+        # Check voxel values before downloading. A cached run reads the scan once.
+        read_volume(validated.image_file, role="image_path", dtype=np.float32,
+                    allow_singleton_channel=True)
     mx = medmlx_runtime.import_mlx()
     automatic_file = weights_file(model, weights_path, AUTOMATIC_WEIGHTS)
     if isinstance(validated.plan, InteractivePrompt):
@@ -309,6 +312,7 @@ def _infer_and_publish(
                     validated.image_file,
                     validated.destination,
                     plan,
+                    model_id=validated.model,
                     previous_file=validated.previous_file,
                     point_start=point_start,
                     precision=validated.precision,
@@ -328,6 +332,7 @@ def _infer_and_publish(
                     validated.destination,
                     plan,
                     modality,
+                    model_id=validated.model,
                     precision=validated.precision,
                     restoration=validated.restoration,
                     roi_size=roi_size,
@@ -339,7 +344,8 @@ def _infer_and_publish(
             mx.synchronize()
             peak_memory = mx.get_peak_memory()
     revision = cached_revision if cached_revision is not None else weights_revision(weights_dir)
-    details.update(
+    published = PublishedDetails(
+        **details,
         weights_revision=revision,
         checkpoint=plan.rules.checkpoint,
         restoration=validated.restoration,
@@ -369,7 +375,7 @@ def _infer_and_publish(
                 ],
             )
         },
-        "details": cast("PublishedDetails", details),
+        "details": published,
     }
 
 
@@ -389,8 +395,14 @@ def _get_automatic_model(
     from mlx_segment_ct.mlx_network import AutomaticModel, required_shapes
 
     key = tuple(class_ids)
-    if automatic_cache is not None and key in automatic_cache:
-        return automatic_cache[key]
+    # Runs hold _INFERENCE_LOCK through prediction, so the session can safely
+    # reuse one packed network while changing its output channel order.
+    if automatic_cache:
+        previous, model = automatic_cache.popitem()
+        if previous != key:
+            model.select_classes(key)
+        automatic_cache[key] = model
+        return model
     weights = automatic_weights
     if weights is None:
         weights = tensor_loader(
@@ -412,6 +424,7 @@ def _interactive(
     destination: Path,
     prompt: InteractivePrompt,
     *,
+    model_id: ModelId,
     previous_file: Path | None = None,
     point_start: int = 0,
     precision: Precision = "source-fp32",
@@ -439,10 +452,8 @@ def _interactive(
         prompt.rules, roi_size=roi_size, ctmr_roi_size=ctmr_roi_size
     )
     volume, affine = load_volume(image_file)
-    points, _ = prompt.arrays()
-    if ((points < 0) | (points >= np.asarray(volume.shape[1:]))).any():
-        raise InvalidInputError("Interactive click is outside the original CT voxel grid")
     prepared = preprocess(volume, affine, intensity=intensity)
+    del volume
     transformed = transform_points(prepared, prompt)
     previous = (
         None if previous_file is None else previous_logits(previous_file, prepared.image.shape)
@@ -456,6 +467,7 @@ def _interactive(
             weights = _load_point_weights(
                 mx,
                 weights_dir,
+                model_id=model_id,
                 include_automatic=prompt.uses_automatic,
                 automatic_weights=automatic_weights,
                 tensor_loader=tensor_loader,
@@ -464,15 +476,10 @@ def _interactive(
         if prompt.uses_automatic:
             if prompt.class_label is None:
                 raise ModelExecutionError("Automatic interactive branch requires a class label")
-            checkpoint_model_id: ModelId = (
-                "mlx-segment-ctmr"
-                if prompt.rules.checkpoint == "NV-Segment-CTMR"
-                else "mlx-segment-ct"
-            )
             automatic = _get_automatic_model(
                 mx,
                 weights_dir,
-                checkpoint_model_id,
+                model_id,
                 prompt.rules.checkpoint,
                 (prompt.class_label,),
                 precision=precision,
@@ -572,6 +579,7 @@ def _segment(
     plan: Prompt,
     modality: str | None = None,
     *,
+    model_id: ModelId,
     precision: Precision = "source-fp32",
     restoration: str = "scores",
     roi_size: tuple[int, int, int] = ROI_SIZE,
@@ -598,9 +606,6 @@ def _segment(
     )
     label_ids = plan.label_ids or None
     class_ids = class_ids_for_prompt(label_ids, rules, modality)
-    model_id: ModelId = (
-        "mlx-segment-ctmr" if rules.checkpoint == "NV-Segment-CTMR" else "mlx-segment-ct"
-    )
     try:
         model = _get_automatic_model(
             mx,
@@ -619,7 +624,7 @@ def _segment(
     prepared = preprocess(volume, affine, intensity=intensity)
     del volume
     inputs = prepared.image[None]
-    metrics: RollingMetricsBuilder = {}
+    metrics: RollingMetrics = {}
     patch_count = 0
     load_seconds = time.perf_counter() - tick
 
@@ -691,9 +696,16 @@ def _segment(
         restored, restored_affine = restorer.finish()
     # Streaming raises on missing coverage, so NaN is not expected here.
     np.copyto(restored, np.float32(255), where=np.isnan(restored))
+    if (
+        "padded_shape" not in metrics
+        or "predicted_accumulator_bytes" not in metrics
+        or "label_reduction_path" not in metrics
+        or "score_slab_bytes" not in metrics
+        or "device_max_buffer_bytes" not in metrics
+    ):
+        raise ModelExecutionError("Rolling inference did not report its buffer metrics")
     publish({destination: lambda path: save_label_map(path, restored, restored_affine)})
     values = set(class_ids) | {0}
-    rolling = cast("RollingMetrics", metrics)
     details: Details = {
         "mode": "segment_all" if label_ids is None else "class_prompt",
         "label_names": list(plan.label_names),
@@ -710,11 +722,11 @@ def _segment(
         "overlap": 0.25,
         "blend_mode": "constant",
         "padding_mode": "replicate",
-        "padded_shape": rolling["padded_shape"],
-        "predicted_accumulator_bytes": rolling["predicted_accumulator_bytes"],
-        "label_reduction_path": rolling["label_reduction_path"],
-        "score_slab_bytes": rolling["score_slab_bytes"],
-        "device_max_buffer_bytes": rolling["device_max_buffer_bytes"],
+        "padded_shape": metrics["padded_shape"],
+        "predicted_accumulator_bytes": metrics["predicted_accumulator_bytes"],
+        "label_reduction_path": metrics["label_reduction_path"],
+        "score_slab_bytes": metrics["score_slab_bytes"],
+        "device_max_buffer_bytes": metrics["device_max_buffer_bytes"],
         "patch_count": patch_count,
         "load_preprocess_seconds": round(load_seconds, 6),
         "inference_stitch_seconds": round(inference_seconds, 6),
@@ -747,6 +759,7 @@ def _load_point_weights(
     mx: MlxRuntime,
     directory: Path,
     *,
+    model_id: ModelId,
     include_automatic: bool = False,
     automatic_weights: dict[str, array] | None = None,
     tensor_loader: TensorLoader = load_tensors,
@@ -755,6 +768,7 @@ def _load_point_weights(
     from mlx_segment_ct.mlx_network import required_shapes
     from mlx_segment_ct.mlx_point import additional_shapes, correction_shapes
 
+    checkpoint = validate_checkpoint(model_id)
     automatic_path = directory / AUTOMATIC_WEIGHTS
     extra_path = directory / CORRECTION_WEIGHTS
     automatic = (
@@ -762,15 +776,15 @@ def _load_point_weights(
         if automatic_weights is not None
         else tensor_loader(
             automatic_path,
-            model_id="mlx-segment-ct",
-            label="NV-Segment-CT",
+            model_id=model_id,
+            label=checkpoint,
             shapes=required_shapes(),
         )
     )
     extra = tensor_loader(
         extra_path,
-        model_id="mlx-segment-ct",
-        label="NV-Segment-CT",
+        model_id=model_id,
+        label=checkpoint,
         shapes=additional_shapes(),
     )
     weights = {
@@ -783,23 +797,3 @@ def _load_point_weights(
         del automatic
     mx.eval(weights)
     return weights
-
-
-def load_model_for(
-    *,
-    model: ModelId = "mlx-segment-ct",
-    weights_path: str | os.PathLike[str] | None = None,
-    precision: Precision = "source-fp32",
-    interactive: bool = False,
-    tensor_loader: TensorLoader = load_tensors,
-) -> Vista3dModel:
-    """Create a reusable :class:`Vista3dModel` session for cohort or interactive runs."""
-    rules = label_rules(validate_checkpoint(model))
-    del rules
-    return Vista3dModel(
-        model=model,
-        weights_path=weights_path,
-        precision=precision,
-        interactive=interactive,
-        tensor_loader=tensor_loader,
-    )

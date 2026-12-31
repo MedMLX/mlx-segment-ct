@@ -101,6 +101,10 @@ class AutomaticModelStand[ArrayT: ArrayValue, DtypeT: Float32Dtype]:
         """Initialize synthetic automatic-model parameters for the selected classes."""
         del weights, precision
         self.mx = mx
+        self.select_classes(class_ids)
+
+    def select_classes(self, class_ids: Sequence[int]) -> None:
+        mx = self.mx
         ids = np.asarray(class_ids, dtype=np.int64)
         shape = (1, len(ids), 1, 1, 1)
         self.scale = mx.array((2.0 ** -(ids % 3) / 4).astype(np.float32).reshape(shape))
