@@ -131,6 +131,16 @@ def load_model(
 
     Close the returned :class:`Vista3dModel`, or use it as a context manager,
     to release its cached weights and MLX buffers.
+
+    Args:
+        model: ``"mlx-segment-ct"`` (default) or ``"mlx-segment-ctmr"``.
+        weights_path: Optional model folder; omitted downloads the weights on first use.
+        precision: ``"source-fp32"`` (default), ``"fast-fp32"`` or ``"fast-fp16"``.
+        interactive: Load the point-prompt weights now instead of at the first point run.
+
+    Returns:
+        A loaded model whose ``run`` takes the same arguments as :func:`run`, except
+        ``model``, ``weights_path`` and ``precision``.
     """
     return load_model_for(
         model=model,

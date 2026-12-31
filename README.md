@@ -37,7 +37,8 @@ source .venv/bin/activate
 uv pip install "mlx-segment-ct>=0.6.0"
 ```
 
-The package provides `load_model`, the `mlx-segment-ct` CLI, automatic NIfTI unit conversion, default `model="mlx-segment-ct"` and `source-fp32` precision naming.
+`mlx-segment-ct` is the VISTA-3D package for MLX. Import it as `mlx_segment_ct`; it also
+installs the `mlx-segment-ct` command.
 
 ## Run
 
@@ -175,36 +176,9 @@ Both agree on a 1.5 mm source.
 
 ### Python API
 
-```python
-from pathlib import Path
-
-from medmlx_core.runtime import import_mlx
-from mlx_segment_ct import (
-    InteractivePrompt, PointModel, interactive_labels, interactive_logits, transform_points,
-)
-from mlx_segment_ct.bundle_transforms import load_volume, preprocess
-
-mx = import_mlx()
-weights = Path("weights")
-point_weights = {
-    **mx.load(str(weights / "automatic.safetensors")),
-    **mx.load(str(weights / "correction.safetensors")),
-}
-volume, affine = load_volume(Path("ct.nii.gz"))
-prepared = preprocess(volume, affine)
-request = InteractivePrompt(points=((40.0, 50.0, 30.0),), point_labels=(1,))
-request = transform_points(prepared, request)
-point = PointModel(point_weights, mx=mx)
-logits = interactive_logits(prepared.image[None], request, point, mx=mx, roi_size=(128, 128, 128))
-labels = interactive_labels(logits, request)
-```
-
-- Images are FP32 `(1, 1, X, Y, Z)`. Dimensions must be divisible by 16, with more than
-  one voxel at the deepest level.
-- For a class that enables the automatic branch, pass `automatic_model=AutomaticModel(...)`.
-  `interactive_logits` also takes `previous_logits` and `point_start`.
-- `automatic_logits` returns full automatic scores; `rolling_logits` holds only an
-  axis-0 ring of them.
+The [Python API reference](https://github.com/MedMLX/mlx-segment-ct/blob/main/docs/api.md) lists every
+argument of `run` and `load_model`, and covers the array functions for point prompts,
+corrections and automatic scores.
 
 ## Use with MedMLX
 

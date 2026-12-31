@@ -27,7 +27,7 @@ from mlx_segment_ct.mlx_point_window import PointWindowPredictor
 
 
 def transform_points(prepared: Preprocessed, prompt: InteractivePrompt) -> InteractivePrompt:
-    """Bundle evaluator: inv(current affine) @ original affine @ homogeneous clicks.
+    """Move clicks from the source image grid to the preprocessed grid.
 
     ``prompt`` holds (x, y, z) voxel indices on the original image grid; the returned
     prompt holds float voxel coordinates on ``prepared.image``'s grid (after 1.5 mm
@@ -61,11 +61,11 @@ def interactive_logits[ArrayT: ArrayValue](
     previous_logits: HostArray | None = None,
     point_start: int = 0,
 ) -> HostArray:
-    """Point-centered bundle windows; FP32 NCDHW logits retain NaN outside coverage.
+    """Run point-prompted segmentation in windows centered on the clicks.
 
     ``prompt`` coordinates are on the preprocessed image grid. With active clicks,
     class IDs through 132 require ``automatic_model`` even with previous logits;
-    unlabelled objects and IDs above 132 use only the point branch for either checkpoint.
+    unlabeled objects and IDs above 132 use only the point branch for either checkpoint.
     All-padding class prompts retain the automatic branch, including IDs above 132.
     The bundle uses center_only=True. Its overlap/gaussian arguments do not affect
     the point inferer: overlapping patches are summed with a binary coverage map.
@@ -137,7 +137,7 @@ def interactive_logits[ArrayT: ArrayValue](
 
 
 def interactive_labels(logits: HostArray, prompt: InteractivePrompt) -> HostArray:
-    """Bundle VistaPostTransformd before inversion, preserving NaN and mean-fill behavior.
+    """Turn point-prompt logits into a label volume on the preprocessed grid.
 
     Returns float32 ``(1, X, Y, Z)`` labels on the preprocessed grid: 0 for
     background, 1 (no class) or ``prompt.class_label`` for the object, and NaN for

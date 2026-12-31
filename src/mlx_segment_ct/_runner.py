@@ -173,7 +173,11 @@ class Vista3dModel(LoadedModel["dict[str, array]"]):
         modality: Modality | None = None,
         restoration: Restoration = "scores",
     ) -> RunResult:
-        """Segment one scan or perform a point correction using the loaded model weights."""
+        """Segment one scan, or correct a point result, with the loaded weights.
+
+        Takes the same arguments as :func:`mlx_segment_ct.run`, except ``model``,
+        ``weights_path`` and ``precision``, which :func:`load_model` sets.
+        """
         started = time.perf_counter()
         automatic_weights = self.network
         validated = validate_run_inputs(

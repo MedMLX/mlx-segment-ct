@@ -211,11 +211,11 @@ class RestorationGrid:
 
 
 def load_volume(path: Path) -> tuple[FloatArray, DoubleArray]:
-    """``LoadImaged(image_only=True)`` and ``EnsureChannelFirstd`` via ``read_monai_volume``.
+    """Read a 3D NIfTI volume as MONAI's ``LoadImaged`` and ``EnsureChannelFirstd`` do.
 
-    Reads a 3D NIfTI-1/2 volume, optionally with one trailing channel. Meter
-    and micron spatial headers convert to millimeters automatically; unspecified
-    units count as millimeters. Returns float32 ``(1, X, Y, Z)`` and float64 affine.
+    The file is NIfTI-1 or NIfTI-2, optionally with one trailing channel. Meter and
+    micron spatial headers convert to millimeters automatically; unspecified units
+    count as millimeters. Returns float32 ``(1, X, Y, Z)`` and float64 affine.
     """
     volume = read_monai_volume(path, role="NV-Segment-CT", allow_singleton_channel=True)
     return volume.data[None], volume.affine

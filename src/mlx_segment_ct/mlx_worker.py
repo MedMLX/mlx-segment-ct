@@ -22,7 +22,7 @@ def automatic_logits(
     with_coord: bool = False,
     **kwargs: object,
 ) -> HostArray:
-    """Return NCDHW logits with the admitted NV automatic/class-prompt settings.
+    """Return automatic class logits for one volume by sliding-window inference.
 
     Window batch size stays one: the NV models accept one image at a time.
     ``predictor`` accepts/returns MLX arrays; optional coordinates have MONAI's
