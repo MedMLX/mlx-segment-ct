@@ -87,7 +87,7 @@ A local weights folder holds `automatic.safetensors` and `correction.safetensors
 | `output_dir` | Directory for `mask.nii.gz` |
 | `weights_path` | Optional folder with `automatic.safetensors`, plus `correction.safetensors` for points |
 | `classes` | Class names (list or comma-separated string, case insensitive) or numeric IDs |
-| `segment_all` | Every class of the checkpoint; also the default without prompts |
+| `segment_all` | Default without prompts. For CTMR, `modality` selects the class set (default `MRI_BODY`, 50 classes). Omit `segment_all` when supplying classes or points. |
 | `points`, `point_labels` | Clicks as `(x, y, z)` source voxels, with one code each |
 | `previous_logits_path`, `point_start` | Correct an earlier point result (see below) |
 | `interactive` | Require point mode; clicks select it anyway |
