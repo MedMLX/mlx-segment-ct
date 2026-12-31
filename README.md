@@ -37,12 +37,13 @@ source .venv/bin/activate
 uv pip install "mlx-segment-ct>=0.6.0"
 ```
 
-The package provides `load_model`, the `mlx-segment-ct` CLI, automatic NIfTI unit conversion, default `model="mlx-segment-ct"` and `source-fp32` precision naming.
+`mlx-segment-ct` is the VISTA-3D package for MLX. Import it as `mlx_segment_ct`; it also
+installs the `mlx-segment-ct` command.
 
 ## Run
 
 ```python
-from mlx_segment_ct import load_model, run
+from mlx_segment_ct import run
 
 run(image_path="ct.nii.gz", output_dir="all")
 run(image_path="ct.nii.gz", output_dir="organs", classes="liver, spleen")
@@ -51,10 +52,6 @@ run(
     points=[[40, 50, 30], [44, 51, 30]], point_labels=[1, 0],
 )
 run(model="mlx-segment-ctmr", image_path="mri.nii.gz", output_dir="mri_all")
-
-with load_model() as vista:
-    vista.run(image_path="ct1.nii.gz", output_dir="out1", classes="liver")
-    vista.run(image_path="ct2.nii.gz", output_dir="out2", classes="liver")
 ```
 
 ```sh
@@ -64,6 +61,22 @@ mlx-segment-ct labels --model mlx-segment-ct
 
 The click coordinates are examples: use `(x, y, z)` voxels inside your image and its
 preprocessed foreground crop. `1` includes a point; `0` excludes it.
+
+### Load VISTA-3D once to segment several CT scans
+
+Install `mlx-segment-ct` as shown above and give each CT NIfTI its own output
+directory. `load_model()` downloads the default CT weights on first use.
+For local weights, pass `weights_path` to `load_model`. Each `vista.run`
+reuses the network and writes `mask.nii.gz` in that scan's directory.
+Leaving the `with` block releases the model.
+
+```python
+from mlx_segment_ct import load_model
+
+with load_model() as vista:
+    vista.run(image_path="ct1.nii.gz", output_dir="out1", classes="liver")
+    vista.run(image_path="ct2.nii.gz", output_dir="out2", classes="liver")
+```
 
 ### Models and weights
 
@@ -175,36 +188,10 @@ Both agree on a 1.5 mm source.
 
 ### Python API
 
-```python
-from pathlib import Path
-
-from medmlx_core.runtime import import_mlx
-from mlx_segment_ct import (
-    InteractivePrompt, PointModel, interactive_labels, interactive_logits, transform_points,
-)
-from mlx_segment_ct.bundle_transforms import load_volume, preprocess
-
-mx = import_mlx()
-weights = Path("weights")
-point_weights = {
-    **mx.load(str(weights / "automatic.safetensors")),
-    **mx.load(str(weights / "correction.safetensors")),
-}
-volume, affine = load_volume(Path("ct.nii.gz"))
-prepared = preprocess(volume, affine)
-request = InteractivePrompt(points=((40.0, 50.0, 30.0),), point_labels=(1,))
-request = transform_points(prepared, request)
-point = PointModel(point_weights, mx=mx)
-logits = interactive_logits(prepared.image[None], request, point, mx=mx, roi_size=(128, 128, 128))
-labels = interactive_labels(logits, request)
-```
-
-- Images are FP32 `(1, 1, X, Y, Z)`. Dimensions must be divisible by 16, with more than
-  one voxel at the deepest level.
-- For a class that enables the automatic branch, pass `automatic_model=AutomaticModel(...)`.
-  `interactive_logits` also takes `previous_logits` and `point_start`.
-- `automatic_logits` returns full automatic scores; `rolling_logits` holds only an
-  axis-0 ring of them.
+The [Python API reference](https://github.com/MedMLX/mlx-segment-ct/blob/main/docs/api.md) lists
+the arguments for `run` and `load_model`. The [point prompt example](https://github.com/MedMLX/mlx-segment-ct/blob/main/docs/api.md#point-prompts-on-arrays)
+shows how to transform a click, call [`interactive_logits`](https://github.com/MedMLX/mlx-segment-ct/blob/main/docs/api.md#interactive_logits)
+and save the raw scores for a correction.
 
 ## Use with MedMLX
 
