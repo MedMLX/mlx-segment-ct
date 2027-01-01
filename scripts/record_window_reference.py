@@ -105,8 +105,8 @@ def main() -> None:
     parser.add_argument("--references", type=Path, default=Path("work/real-reference"))
     args = parser.parse_args()
     monai_version = monai_version_string()
-    if monai_version != "1.6.0":
-        raise RuntimeError(f"Expected MONAI 1.6.0, got {monai_version}")
+    if monai_version != "1.6.1":
+        raise RuntimeError(f"Expected MONAI 1.6.1, got {monai_version}")
     torch_rt = torch_api()
     nib = nibabel_api()
     vt = vista_transforms()
@@ -151,9 +151,10 @@ def main() -> None:
         info = cast(dict[str, object], json.loads(str(original["metadata"])))
         full_network = name.startswith("full_")
         info.update(
-            reference="MONAI 1.6.0 VISTA3D"
+            reference="MONAI 1.6.1 VISTA3D"
             if full_network
-            else "MONAI 1.6.0 with deterministic model boundary",
+            else "MONAI 1.6.1 with deterministic model boundary",
+            monai_version=monai_version,
             torch_version=torch_rt.__version__,
             numpy_version=np.__version__,
             nibabel_version=nib.__version__,

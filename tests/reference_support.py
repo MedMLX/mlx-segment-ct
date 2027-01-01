@@ -32,6 +32,8 @@ from fixture_inputs import random_weights
 from scipy import ndimage
 
 FIXTURES = Path(__file__).parent / "fixtures"
+# MONAI 1.6.0 and 1.6.1 record the same arrays.
+_MONAI_VERSIONS = ("1.6.0", "1.6.1")
 REFERENCE_KEY = f"{platform.system().lower()}-{platform.machine()}-cpu"
 
 
@@ -87,12 +89,12 @@ def load_fixture(name: str) -> tuple[NumericFixtures, FixtureMetadata]:
         with np.load(path, allow_pickle=False) as archive:
             arrays.update(cast("NumericFixtures", dict(archive)))
         real_info = cast("FixtureMetadata", json.loads(str(arrays.pop("real_metadata"))))
-        assert real_info["monai_version"] == "1.6.0"
+        assert real_info["monai_version"] in _MONAI_VERSIONS
         assert real_info["bundle_revision"] == "f9f5f51b589e5dc9c23c453cf5138398e4084056"
         assert real_info["reference_backend"] == REFERENCE_KEY
     info = cast("FixtureMetadata", json.loads(str(arrays.pop("metadata"))))
     assert info["schema_version"] == 1
-    assert info["monai_version"] == "1.6.0"
+    assert info["monai_version"] in _MONAI_VERSIONS
     assert info["bundle_revision"] == "f9f5f51b589e5dc9c23c453cf5138398e4084056"
     assert info["reference_backend"] == REFERENCE_KEY
     if "output_parts" in info:

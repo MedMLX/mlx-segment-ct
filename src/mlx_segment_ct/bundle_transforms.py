@@ -31,6 +31,7 @@ from typing import Literal, Protocol, cast
 import nibabel as nib
 import numpy as np
 from medmlx_core.errors import InvalidInputError
+from medmlx_core.geometry import same_grid, torch_mm
 from medmlx_core.metal_resample import sample_volume
 from medmlx_core.transforms import (
     ResamplePlan,
@@ -42,7 +43,12 @@ from medmlx_core.transforms import (
     scale_intensity_range,
     spacing,
 )
-from medmlx_core.volumes import read_monai_volume, save_nifti
+from medmlx_core.volumes import (
+    NiftiHeader,
+    read_monai_volume,
+    save_nifti,
+    set_spatial_forms,
+)
 
 from mlx_segment_ct._types import (
     DoubleArray,
@@ -53,8 +59,8 @@ from mlx_segment_ct._types import (
 
 
 class _NiftiLabelImage(Protocol):
-    def set_sform(self, affine: HostArray, code: int | None = None) -> None: ...
-    def set_qform(self, affine: HostArray, code: int | None = None) -> None: ...
+    @property
+    def header(self) -> NiftiHeader: ...
     def to_filename(self, filename: str | Path) -> None: ...
     def to_stream(self, io_obj: object) -> None: ...
     def set_filename(self, filename: str) -> None: ...
@@ -110,7 +116,10 @@ class Preprocessed:
 
         Returns the float32 field and the affine MONAI records for it.
         """
-        data, affine = orient(volume, self.affine, axis_codes(self.oriented_from))
+        # Undo the recorded axis moves from an exact RAS grid. At 45 degrees of obliquity
+        # rounding could give the oriented affine other axis codes than the scan had.
+        data, moves = orient(volume, np.eye(4), axis_codes(self.oriented_from))
+        affine = torch_mm(self.affine, moves)
         # CropForeground.inverse: the zero padding is undone by a full-extent crop
         # (identity translation), then Crop.inverse pads back what was cropped.
         start, end, shape = self.cropped.start, self.cropped.end, self.cropped.source_shape
@@ -218,8 +227,8 @@ def preprocess(
 ) -> Preprocessed:
     """Run the pinned preprocessing on the image and optional nearest-resampled keys.
 
-    ``extra`` maps keys to float32 (volume, affine) pairs for nearest resampling, followed by
-    the image's crop and RAS orientation. ``intensity`` selects
+    ``extra`` maps keys to float32 (volume, affine) pairs on the image grid for nearest
+    resampling, followed by the image's crop and RAS orientation. ``intensity`` selects
     NV-Segment-CT's fixed range (``"range"``) or NV-Segment-CTMR's percentiles.
 
     ``image`` is float32 ``(1, X, Y, Z)`` as ``load_volume`` returns it, and ``affine``
@@ -247,6 +256,7 @@ def preprocess(
     cropped = _Cropped(start, end, _shape(resampled_image))
     window = (slice(None), *(slice(begin, stop) for begin, stop in zip(start, end, strict=True)))
     data = resampled_image[window]
+    resampled_affine = image_affine
     image_affine = image_affine @ _translate(start)
     if intensity == "range":
         data = scale_intensity_range(data, *INTENSITY_RANGE, 0.0, 1.0)
@@ -261,11 +271,13 @@ def preprocess(
         values, values_affine = spacing(
             volume, volume_affine, RESAMPLE_SPACING, mode="nearest", backend="metal"
         )
-        if _shape(values) != cropped.source_shape:
+        if not same_grid(
+            _shape(values), values_affine, cropped.source_shape, resampled_affine,
+            atol_mm=AFFINE_TOL,
+        ):
             raise InvalidInputError(f"NV-Segment-CT {key} resamples to a different grid")
-        values = values[window]
-        values_affine = values_affine @ _translate(start)
-        outputs[key] = orient(values, values_affine, "RAS")[0].astype(np.float32)
+        # The image's affine turns both volumes the same way at 45 degrees of obliquity.
+        outputs[key] = orient(values[window], oriented_from, "RAS")[0].astype(np.float32)
     return Preprocessed(
         image=data.astype(np.float32),
         affine=image_affine,
@@ -357,23 +369,22 @@ def _fused_multiply_add(a: np.float32, b: np.float32, c: np.float32) -> np.float
 def save_label_map(path: Path, labels: HostArray, affine: DoubleArray) -> None:
     """Save float32 labels and the supplied affine in a new NIfTI-1 header.
 
-    The source header, including its unit code, is not copied. The sform uses
-    the supplied affine and qform uses NiBabel's shear-stripped representation;
-    both have code 1.
+    The source header, including its unit code, is not copied. The sform holds the
+    supplied affine with code 1. The qform repeats it with code 1, or is uncoded for a
+    sheared affine it cannot represent.
     """
     data = np.asarray(labels)
     data = data[0] if data.ndim == 4 and data.shape[0] == 1 else data
     image = cast("_Nifti1Constructor", nib.Nifti1Image)(data.astype(np.float32, copy=False), affine)
-    image.set_sform(affine, code=1)
-    image.set_qform(affine, code=1)
+    set_spatial_forms(image.header, affine)
     save_nifti(cast("nib.Nifti1Image", image), path)
 
 
 def _reorient_affine(
     affine: DoubleArray, shape: tuple[int, int, int], axcodes: str
 ) -> DoubleArray:
-    """Compute the reoriented voxel-to-world affine via ``orientation_transform``."""
-    ornt = orientation_transform(affine, axcodes)
+    """Compute the voxel-to-world affine after moving a RAS grid's axes to ``axcodes``."""
+    ornt = orientation_transform(np.eye(4), axcodes)
     undo_reorder = np.eye(4)[[*(int(axis) for axis in ornt[:, 0]), 3], :]
     undo_flip = np.diag([*(float(flip) for flip in ornt[:, 1]), 1.0])
     center = -(np.asarray(shape, dtype=np.float64) - 1) / 2.0

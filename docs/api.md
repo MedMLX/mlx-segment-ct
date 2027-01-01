@@ -181,7 +181,7 @@ preprocess(
 
 Run the pinned preprocessing on the image and optional nearest-resampled keys.
 
-`extra` maps keys to float32 (volume, affine) pairs for nearest resampling, followed by the image's crop and RAS orientation. `intensity` selects NV-Segment-CT's fixed range (`"range"`) or NV-Segment-CTMR's percentiles.
+`extra` maps keys to float32 (volume, affine) pairs on the image grid for nearest resampling, followed by the image's crop and RAS orientation. `intensity` selects NV-Segment-CT's fixed range (`"range"`) or NV-Segment-CTMR's percentiles.
 
 `image` is float32 `(1, X, Y, Z)` as `load_volume` returns it, and `affine` its voxel-to-world matrix (NIfTI RAS, assumed millimeters). Voxel values must be finite. They are scaled to [0, 1] in the usual nondegenerate case (see `scale_intensity_percentiles` for the equal-percentile case). The result is on the RAS-oriented 1.5 mm foreground crop.
 

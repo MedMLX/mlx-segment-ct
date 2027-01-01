@@ -1,6 +1,6 @@
 """Record the pinned CTMR preprocessing transforms on HCC-TACE CT crops.
 
-Run with MONAI 1.6.0 and its Torch CPU dependencies. The reference cases use
+Run with MONAI 1.6.1 and its Torch CPU dependencies. The reference cases use
 controlled geometry to exercise orientation and resampling with real CT pixels.
 """
 
@@ -30,8 +30,8 @@ def main() -> None:
     parser.add_argument("--output", type=Path, default=Path("work/real-reference"))
     args = parser.parse_args()
     monai_version = monai_version_string()
-    if monai_version != "1.6.0":
-        raise RuntimeError(f"Expected MONAI 1.6.0, got {monai_version}")
+    if monai_version != "1.6.1":
+        raise RuntimeError(f"Expected MONAI 1.6.1, got {monai_version}")
     torch = torch_api()
     nib = nibabel_api()
     mt = monai_transforms()

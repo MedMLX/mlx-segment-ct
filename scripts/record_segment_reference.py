@@ -2,7 +2,7 @@
 
 The network boundary uses the deterministic stand-in from the runner tests;
 MONAI performs the upstream preprocessing, sliding windows and restoration.
-Run after record_geometry_reference.py with MONAI 1.6.0 and Torch on CPU.
+Run after record_geometry_reference.py with MONAI 1.6.1 and Torch on CPU.
 """
 
 from __future__ import annotations
@@ -38,8 +38,8 @@ def main() -> None:
     parser.add_argument("--ctmr", action="store_true", help="Record the CTMR bundle runner")
     args = parser.parse_args()
     monai_version = monai_version_string()
-    if monai_version != "1.6.0":
-        raise RuntimeError(f"Expected MONAI 1.6.0, got {monai_version}")
+    if monai_version != "1.6.1":
+        raise RuntimeError(f"Expected MONAI 1.6.1, got {monai_version}")
     torch = torch_api()
     nib = nibabel_api()
     mt = monai_transforms()
@@ -56,7 +56,8 @@ def main() -> None:
     with np.load(fixture_path, allow_pickle=False) as archive:
         info = cast(dict[str, object], json.loads(str(archive["metadata"])))
     info.update(
-        reference="MONAI 1.6.0 VISTA3D with deterministic model boundary",
+        reference="MONAI 1.6.1 VISTA3D with deterministic model boundary",
+        monai_version=monai_version,
         torch_version=torch.__version__,
         numpy_version=np.__version__,
         nibabel_version=nib.__version__,

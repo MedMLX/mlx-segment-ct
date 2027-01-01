@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import os
 from collections.abc import Callable, Iterator, Sequence
+from itertools import permutations, product
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, cast
 
@@ -271,6 +272,56 @@ def test_preprocessing_and_restoration_match_upstream(name: str, tmp_path: Path)
     save_label_map(saved, restored, restored_affine)
     assert_saved(saved, data, f"{name}::restored")
     assert load_nifti(str(saved)).shape == load_nifti(str(source)).shape
+
+
+def test_labels_return_to_their_voxels_at_45_degrees_of_obliquity() -> None:
+    """Two voxel axes are equally close to R, so rounding picks the scan's axis codes."""
+    turn, tilt = np.deg2rad(45), np.deg2rad(20)
+    directions = np.array(
+        [[np.cos(turn), -np.sin(turn), 0], [np.sin(turn), np.cos(turn), 0], [0, 0, 1]]
+    ) @ np.array([[1, 0, 0], [0, np.cos(tilt), -np.sin(tilt)], [0, np.sin(tilt), np.cos(tilt)]])
+    source = np.random.default_rng(3).integers(1, 5, (3, 4, 5)).astype(np.float32)
+    for order in permutations(range(3)):
+        for signs in product((1.0, -1.0), repeat=3):
+            affine = np.eye(4)
+            affine[:3, :3] = directions[:, order] * signs * 1.5
+            affine[:3, 3] = (-50.0, 30.0, -700.0)
+            turned = affine.copy()
+            turned[:3, :3] += np.sign(affine[:3, :3]) * [[1e-7], [-1e-7], [0]]
+            prepared = preprocess(source[None], affine, {"labels": (source[None], turned)})
+            labels = prepared.extra["labels"]
+            case = f"{order} {signs}"
+            restored, grid = prepared.invert(labels)
+            np.testing.assert_array_equal(restored[0], source, err_msg=case)
+            np.testing.assert_allclose(grid, affine, rtol=0, atol=1e-6, err_msg=case)
+            restorer = ScoreRestorer(prepared.restoration_grid(), [1, 2, 3, 4])
+            for index, plane in enumerate(labels[0]):
+                scores = np.where(np.arange(1, 5)[:, None, None] == plane, 1, -1)
+                restorer.add_plane(index, scores.astype(np.float32))
+            scored, grid = restorer.finish()
+            np.testing.assert_array_equal(scored[0], source, err_msg=case)
+            np.testing.assert_allclose(grid, affine, rtol=0, atol=1e-6, err_msg=case)
+
+
+def test_paired_volume_must_share_the_image_grid() -> None:
+    """A mirrored volume has the image's shape, so only its affine tells them apart."""
+    data = np.arange(1, 61, dtype=np.float32).reshape(1, 3, 4, 5)
+    affine = np.diag([1.5, 1.5, 1.5, 1.0])
+    mirrored = np.diag([-1.5, 1.5, 1.5, 1.0])
+    mirrored[0, 3] = 3.0
+    with pytest.raises(InvalidInputError, match="labels resamples to a different grid"):
+        preprocess(data, affine, {"labels": (data[:, ::-1], mirrored)})
+
+
+def test_sheared_mask_does_not_code_a_conflicting_qform(tmp_path: Path) -> None:
+    """A qform drops shear, so coding one would give the mask two different grids."""
+    affine = np.diag([1.5, 1.5, 3.0, 1.0])
+    affine[0, 2] = 0.6
+    path = tmp_path / "mask.nii.gz"
+    save_label_map(path, np.zeros((1, 3, 4, 5), dtype=np.float32), affine)
+    header = cast("NiftiHeader", load_nifti(str(path)).header)
+    np.testing.assert_allclose(header.get_best_affine(), affine, rtol=0, atol=1e-6)
+    assert (int(header["sform_code"]), int(header["qform_code"])) == (1, 0)
 
 
 @pytest.mark.parametrize("name", GEOMETRIES)

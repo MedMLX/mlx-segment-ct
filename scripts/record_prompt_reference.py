@@ -30,8 +30,8 @@ def main() -> None:
     parser.add_argument("--references", type=Path, default=Path("work/real-reference"))
     args = parser.parse_args()
     monai_version = monai_version_string()
-    if monai_version != "1.6.0":
-        raise RuntimeError(f"Expected MONAI 1.6.0, got {monai_version}")
+    if monai_version != "1.6.1":
+        raise RuntimeError(f"Expected MONAI 1.6.1, got {monai_version}")
     torch = torch_api()
     nib = nibabel_api()
     infer_points = point_inferer_fn()
@@ -67,6 +67,7 @@ def main() -> None:
         info = cast(dict[str, object], json.loads(str(old["metadata"])))
         info.pop("output_parts", None)
         info.update(
+            monai_version=monai_version,
             torch_version=torch.__version__,
             numpy_version=np.__version__,
             nibabel_version=nib.__version__,
