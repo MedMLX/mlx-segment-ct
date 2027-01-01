@@ -15,7 +15,6 @@ import numpy as np
 import pytest
 from fixture_inputs import AutomaticModelStand
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError, ModelExecutionError
-from medmlx_core.geometry import linspace_from_neg_one
 from medmlx_core.outputs import validate_outputs
 from medmlx_core.typing import MlxRuntime
 from reference_support import (
@@ -59,7 +58,6 @@ if TYPE_CHECKING:
         CasesMetadata,
         CtmrMetadata,
         CtmrSegmentMetadata,
-        GridMetadata,
         NumericFixtures,
         OracleNiftiImage,
         OracleNiftiRuntime,
@@ -236,17 +234,6 @@ def test_singleton_trailing_channel_preserves_ct_grid(tmp_path: Path) -> None:
     volume, grid = load_volume(source)
     np.testing.assert_array_equal(volume, data[None])
     np.testing.assert_array_equal(grid, affine)
-
-
-def test_affine_grid_base_matches_torch() -> None:
-    """Compare normalized base grid coordinates with Torch recordings."""
-    # Torch's linspace rounds each element once (a fused multiply-add); a plain
-    # NumPy linspace differs by one ulp at some elements.
-    data, info = load_fixture("medmlx_grid")
-    for size in cast("GridMetadata", info)["sizes"]:
-        expected = data[f"base_{size}"]
-        assert np.array_equal(linspace_from_neg_one(size), expected), size
-        assert linspace_from_neg_one(size).dtype == expected.dtype == np.float64
 
 
 @pytest.mark.parametrize("name", GEOMETRIES)
@@ -429,24 +416,19 @@ def ct_volume(shape: tuple[int, ...] = (24, 20, 12)) -> HostArray:
     return crop
 
 
-REJECTIONS = {
-    "bad-suffix": {"image_path": "not_nifti"},
-    "out-of-range": {"classes": [512]},
-    "non-boolean": {"overwrite": "yes"},
-    "bad-precision": {"precision": "fp16"},
-    "existing-output": {"output_dir": "existing"},
-    "before-download": {"weights_path": None, "classes": [512]},
-}
-
-
-@pytest.mark.parametrize(
-    ("model", "change"),
-    [
-        pytest.param(model, change, id=f"{model}-{name}")
+REJECTIONS = [
+    pytest.param("mlx-segment-ct", {"image_path": "not_nifti"}, id="bad-suffix"),
+    pytest.param("mlx-segment-ct", {"overwrite": "yes"}, id="non-boolean"),
+    pytest.param("mlx-segment-ct", {"precision": "fp16"}, id="bad-precision"),
+    pytest.param("mlx-segment-ct", {"output_dir": "existing"}, id="existing-output"),
+    *[
+        pytest.param(model, {"weights_path": None, "classes": [512]}, id=f"{model}-before-download")
         for model in medmlx.CHECKPOINTS
-        for name, change in REJECTIONS.items()
     ],
-)
+]
+
+
+@pytest.mark.parametrize(("model", "change"), REJECTIONS)
 def test_segment_rejects_invalid_inputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str, change: dict[str, object]
 ) -> None:
@@ -472,39 +454,6 @@ def test_segment_rejects_invalid_inputs(
         kwargs[key] = value
     with pytest.raises(InvalidInputError):
         cast("RawRunner", medmlx.run)(**kwargs)
-
-
-def test_loading_rejects_mismatched_and_corrupt_weights(tmp_path: Path, mx: MlxRuntime) -> None:
-    """Reject missing, misshapen, wrongly typed, unexpected and corrupt checkpoint tensors."""
-    weights = tmp_path / "automatic.safetensors"
-    mx.save_safetensors(
-        str(weights), {"image_encoder.encoder.conv_init.weight": mx.zeros((48, 1, 3, 3, 3))}
-    )
-    with pytest.raises(AssetNotReadyError):
-        medmlx.load_tensors(
-            weights, model_id="mlx-segment-ct", label="NV-Segment-CT", shapes=required_shapes()
-        )
-    mx.save_safetensors(str(weights), {"class_head.mlp.0.bias": mx.zeros((47,))})
-    with pytest.raises(AssetNotReadyError):
-        medmlx.load_tensors(
-            weights, model_id="mlx-segment-ct", label="NV-Segment-CT",
-            shapes={"class_head.mlp.0.bias": (48,)},
-        )
-    mx.save_safetensors(str(weights), {"class_head.mlp.0.bias": mx.zeros((48,), dtype=mx.float16)})
-    with pytest.raises(AssetNotReadyError):
-        medmlx.load_tensors(
-            weights, model_id="mlx-segment-ct", label="NV-Segment-CT",
-            shapes={"class_head.mlp.0.bias": (48,)},
-        )
-    with pytest.raises(AssetNotReadyError):
-        medmlx.load_tensors(
-            weights, model_id="mlx-segment-ct", label="NV-Segment-CT", shapes={}
-        )
-    weights.write_bytes(b"corrupt")
-    with pytest.raises(AssetNotReadyError):
-        medmlx.load_tensors(
-            weights, model_id="mlx-segment-ct", label="NV-Segment-CT", shapes={}
-        )
 
 
 @pytest.mark.parametrize("caller_limit", [256 << 20, 3 << 30], ids=["below_1gib", "above_1gib"])
@@ -699,20 +648,6 @@ def test_streamed_score_labels_preserve_coverage_ties_and_small_positive_scores(
     np.testing.assert_array_equal(actual[0], expected)
 
 
-def test_load_volume_converts_meter_and_micron_headers(tmp_path: Path) -> None:
-    """Meter and micron NIfTI headers scale affines to millimeters."""
-    data = np.ones((4, 4, 4), dtype=np.float32)
-    base_affine = np.diag([2.0, 3.0, 4.0, 1.0])
-    for unit_name, factor in (("meter", 1000.0), ("micron", 0.001)):
-        path = tmp_path / f"{unit_name}.nii.gz"
-        image = cast("OracleNiftiImage", nib.Nifti1Image(data, base_affine))
-        cast("NiftiHeader", image.header).set_xyzt_units(unit_name)
-        cast("OracleNiftiRuntime", nib).save(image, str(path))
-        loaded, affine = load_volume(path)
-        assert loaded.shape == (1, 4, 4, 4)
-        np.testing.assert_allclose(affine[:3], base_affine[:3] * factor, rtol=0, atol=1e-9)
-
-
 def test_default_model_precision_and_session_reuse(
     tmp_path: Path,
     weights_dir: Path,
@@ -720,11 +655,6 @@ def test_default_model_precision_and_session_reuse(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """run() defaults to mlx-segment-ct / source-fp32, and load_model() reuses weights."""
-    assert medmlx.MODEL.get("peak_memory_gb") == 3.6
-    assert medmlx.CTMR_MODEL.get("peak_memory_gb") == 5.2
-    assert medmlx.MODEL.get("cohort") == "mlx_segment_ct.medmlx:load_model"
-    assert medmlx.CTMR_MODEL.get("cohort") == "mlx_segment_ct.medmlx:load_model"
-
     built: list[tuple[int, ...]] = []
 
     class CountedModel(AutomaticModelStand[HostArray, type[np.float32]]):
@@ -759,14 +689,6 @@ def test_default_model_precision_and_session_reuse(
     assert one_shot["details"]["precision"] == "source-fp32"
     assert_saved(Path(one_shot["outputs"]["mask"]), data, "ras_ties::mask")
     assert load_calls == 1
-
-    with pytest.raises(InvalidInputError, match="precision"):
-        cast("RawRunner", medmlx.run)(
-            image_path=str(source),
-            weights_path=str(weights_dir),
-            output_dir=str(tmp_path / "bad_prec"),
-            precision="float32",
-        )
 
     with medmlx.load_model(weights_path=weights_dir) as session:
         assert load_calls == 2

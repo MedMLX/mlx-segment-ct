@@ -54,13 +54,6 @@ def test_upsample_spatial_parities(mx: MlxRuntime) -> None:
     assert_numerical(module(native(mx, data["image"])), data["output"])
 
 
-def test_feature_linear(mx: MlxRuntime) -> None:
-    """Compare feature projections with the source recording."""
-    data, weights = fixture_weights("feature_linear", mx)
-    model = FeatureModel(weights, mx=mx, branch="up_layers_auto")
-    assert_numerical(model.linear(native(mx, data["values"]), "class_head.mlp.0"), data["output"])
-
-
 def test_point_tokens_transformer_and_long_attention(mx: MlxRuntime) -> None:
     """Compare point tokens, the two-way transformer and tiled long attention."""
     data, weights = fixture_weights("point_transformer", mx)

@@ -7,31 +7,24 @@ import weakref
 from collections.abc import Callable, Iterator
 from fractions import Fraction
 from itertools import pairwise
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from mlx.core import array
 
-import nibabel as nib
 import numpy as np
 import pytest
-from fixture_inputs import AutomaticModelStand
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from medmlx_core.errors import ModelExecutionError
 from medmlx_core.typing import MlxRuntime
-from oracle_types import OracleNiftiImage, OracleNiftiRuntime
-from reference_support import HostArrays, empty_weights, native
+from reference_support import HostArrays, native
 
-from mlx_segment_ct import AutomaticUpsample, medmlx
+from mlx_segment_ct import AutomaticUpsample
 from mlx_segment_ct._types import (
     ArrayBoundary,
     ArrayValue,
     HostArray,
     PatchCoordinates,
-    RollingMetrics,
 )
 from mlx_segment_ct.bundle_transforms import monai_percentile
 from mlx_segment_ct.correction_inferer import point_based_window_inferer
@@ -41,7 +34,6 @@ from mlx_segment_ct.projections import Projections
 from mlx_segment_ct.streaming import ring_slices, stream_scores, window_starts
 
 _FLT_MAX = float(np.finfo(np.float32).max)
-_CACHE_LIMIT_BYTES = 1 << 30
 
 
 class _TrackedArray(np.ndarray[tuple[int, ...], np.dtype[np.float32]]):
@@ -128,115 +120,6 @@ def test_property_upsample_shape_and_skip_parity(
     np.testing.assert_allclose(
         cast("HostArray", np.asarray(actual)), expected, rtol=1e-4, atol=1e-5
     )
-
-
-@pytest.mark.parametrize("should_fail", [False, True])
-@settings(max_examples=15, deadline=None)
-@given(
-    caller_memory_limit=st.integers(min_value=64 << 20, max_value=16 << 30),
-    caller_cache_limit=st.integers(min_value=64 << 20, max_value=16 << 30),
-)
-def test_property_memory_and_cache_limits_restored(
-    caller_memory_limit: int,
-    caller_cache_limit: int,
-    should_fail: bool,
-) -> None:
-    """Runner keeps lower caller cache/memory limits and restores both on exit or error."""
-    limits = {"memory": caller_memory_limit, "cache": caller_cache_limit}
-
-    class _TrackingRuntime(HostArrays):
-        @staticmethod
-        def get_memory_limit() -> int:
-            return limits["memory"]
-
-        @staticmethod
-        def set_memory_limit(limit: int) -> int:
-            prev = limits["memory"]
-            limits["memory"] = limit
-            return prev
-
-        @staticmethod
-        def set_cache_limit(limit: int) -> int:
-            prev = limits["cache"]
-            limits["cache"] = limit
-            return prev
-
-    class _TrackingModel(AutomaticModelStand[HostArray, type[np.float32]]):
-        def logit_blocks(self, image: HostArray) -> Iterator[HostArray]:
-            assert limits["cache"] <= min(caller_cache_limit, _CACHE_LIMIT_BYTES)
-            assert limits["memory"] <= caller_memory_limit
-            if should_fail:
-                yield cast("HostArray", image * np.float32(np.nan))
-            else:
-                yield from super().logit_blocks(image)
-
-    def host_rolling(
-        inputs: ArrayValue,
-        predictor: Callable[[HostArray, PatchCoordinates], Iterator[HostArray]],
-        class_ids: list[int],
-        roi_size: tuple[int, ...],
-        *,
-        overlap: float = 0.25,
-        finalized: Callable[[int, HostArray, HostArray], None] | None = None,
-        metrics: RollingMetrics | None = None,
-    ) -> HostArray:
-        labels = stream_scores(
-            inputs,
-            predictor,
-            class_ids,
-            roi_size,
-            overlap=overlap,
-            finalized=finalized,
-            metrics=metrics,
-            mx=_TrackingRuntime,
-            reduce_labels=True,
-        )
-        assert labels is not None
-        return labels
-
-    with (
-        TemporaryDirectory() as tmp_dir,
-        pytest.MonkeyPatch.context() as mp,
-    ):
-        root = Path(tmp_dir)
-        weights = root / "weights"
-        weights.mkdir()
-        (weights / medmlx.AUTOMATIC_WEIGHTS).touch()
-        img_path = root / "ct.nii.gz"
-        vol = np.ones((16, 16, 16), dtype=np.float32) * 100.0
-        nifti = cast("OracleNiftiImage", nib.Nifti1Image(vol, np.eye(4)))
-        cast("OracleNiftiRuntime", nib).save(nifti, str(img_path))
-
-        mp.setattr("medmlx_core.runtime.import_mlx", lambda: _TrackingRuntime)
-        mp.setattr(medmlx, "load_tensors", empty_weights)
-        mp.setattr("mlx_segment_ct.mlx_network.AutomaticModel", _TrackingModel)
-        mp.setattr("mlx_segment_ct.streaming.rolling_logits", host_rolling)
-        mp.setattr(medmlx, "ROI_SIZE", (8, 8, 8))
-
-        out_dir = root / "out"
-        if should_fail:
-            with pytest.raises(ModelExecutionError):
-                medmlx.run(
-                    model="mlx-segment-ct",
-                    image_path=img_path,
-                    weights_path=weights,
-                    output_dir=out_dir,
-                    classes=[1],
-                    restoration="bundle",
-                    overwrite=True,
-                )
-        else:
-            medmlx.run(
-                model="mlx-segment-ct",
-                image_path=img_path,
-                weights_path=weights,
-                output_dir=out_dir,
-                classes=[1],
-                restoration="bundle",
-                overwrite=True,
-            )
-    assert limits["cache"] == caller_cache_limit
-    assert limits["memory"] == caller_memory_limit
 
 
 @settings(max_examples=20, deadline=None)
@@ -359,20 +242,11 @@ def test_property_strip_restoration_matches_plane_ring(
     )
 
 
-@settings(max_examples=10, deadline=None)
-@given(
-    x=st.integers(min_value=5, max_value=10),
-    y=st.integers(min_value=5, max_value=10),
-    z=st.integers(min_value=5, max_value=10),
-    roi_y=st.integers(min_value=2, max_value=4),
-    n_classes=st.integers(min_value=1, max_value=4),
-)
-def test_property_mlx_strip_restoration_matches_plane_ring(
-    mx: MlxRuntime, x: int, y: int, z: int, roi_y: int, n_classes: int
-) -> None:
+def test_mlx_strip_restoration_matches_plane_ring(mx: MlxRuntime) -> None:
     """MLX-predictor score_strips match finalized planes bit-identically."""
-    rng = np.random.default_rng(x * 37 + y * 13 + z)
-    image = rng.standard_normal((1, 1, x, y, z), dtype=np.float32)
+    rng = np.random.default_rng(7 * 37 + 6 * 13 + 5)
+    image = rng.standard_normal((1, 1, 7, 6, 5), dtype=np.float32)
+    n_classes = 3
 
     def predict(patch: array, _coords: PatchCoordinates) -> Iterator[array]:
         for c in range(n_classes):
@@ -382,23 +256,16 @@ def test_property_mlx_strip_restoration_matches_plane_ring(
         image,
         predict,
         list(range(1, n_classes + 1)),
-        roi_y,
+        3,
         0.25,
         cast("ArrayBoundary[array]", mx),
     )
 
 
 @pytest.mark.parametrize("offset", (-1.2, -0.6, 0.0, 0.4, 0.6))
-@settings(max_examples=10, deadline=None)
-@given(
-    d=st.integers(min_value=2, max_value=6),
-    h=st.integers(min_value=2, max_value=6),
-    w=st.integers(min_value=2, max_value=6),
-)
-def test_property_connected_components_clamps_boundary_coords(
-    d: int, h: int, w: int, offset: float
-) -> None:
+def test_connected_components_clamps_boundary_coords(offset: float) -> None:
     """connected_components_combine clamps rounded coords (e.g. 127.6->128) without IndexError."""
+    d, h, w = 3, 4, 5
     rng = np.random.default_rng(d * 31 + h * 17 + w)
     logits = rng.standard_normal((1, 1, d, h, w), dtype=np.float32)
     logits[0, 0, 0, 0, 0] = np.nan

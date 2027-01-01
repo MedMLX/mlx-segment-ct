@@ -34,7 +34,6 @@ from mlx_segment_ct._types import (
     Metrics,
     ModelId,
     PointPredictor,
-    RunArguments,
 )
 from mlx_segment_ct.bundle_transforms import load_volume, preprocess
 from mlx_segment_ct.interactive import interactive_scores
@@ -225,18 +224,21 @@ def test_runner_matches_bundle_nifti_geometry_and_labels(
     point, auto = RecordedPoint(data), RecordedAutomatic(data)
     replay_models(monkeypatch, lambda *a, **k: point, lambda *a, **k: auto)
     monkeypatch.setattr(medmlx, "CTMR_ROI_SIZE" if ctmr else "ROI_SIZE", tuple(info["roi"]))
-    kwargs = RunArguments(
+    weights_dir = touch_weights(tmp_path / "weights")
+    points = data["source_points"][0].tolist()
+    point_labels = data["codes"][0].tolist()
+    classes = None if info["target"] is None else [info["target"]]
+    result = medmlx.run(
         model=model,
         image_path=source,
-        weights_path=touch_weights(tmp_path / "weights"),
+        weights_path=weights_dir,
         output_dir=tmp_path / "out",
         interactive=True,
-        points=data["source_points"][0].tolist(),
-        point_labels=data["codes"][0].tolist(),
-        classes=None if info["target"] is None else [info["target"]],
+        points=points,
+        point_labels=point_labels,
+        classes=classes,
         restoration="bundle",
     )
-    result = medmlx.run(**kwargs)
     saved = load_nifti(result["outputs"]["mask"])
     assert np.array_equal(np.asanyarray(saved.dataobj), data["mask"])
     assert np.array_equal(saved.affine, data["mask_affine"])
@@ -244,8 +246,18 @@ def test_runner_matches_bundle_nifti_geometry_and_labels(
 
     # By default the post-processed scores are restored at source resolution.
     point.calls = auto.calls = 0
-    kwargs["restoration"], kwargs["overwrite"] = "scores", True
-    scored = medmlx.run(**kwargs)
+    scored = medmlx.run(
+        model=model,
+        image_path=source,
+        weights_path=weights_dir,
+        output_dir=tmp_path / "out",
+        interactive=True,
+        points=points,
+        point_labels=point_labels,
+        classes=classes,
+        restoration="scores",
+        overwrite=True,
+    )
     field = interactive_scores(data["logits"], transformed)
     labels, interior, margin = dense_restoration(
         field, prepared.affine, affine, volume.shape[1:], [original.output_label]

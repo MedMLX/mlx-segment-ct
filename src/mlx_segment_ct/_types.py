@@ -9,7 +9,6 @@ they do not replace either runtime or claim complete upstream API coverage.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from os import PathLike
 from typing import TYPE_CHECKING, Literal, Protocol, Required, TypedDict
 
 import numpy as np
@@ -185,24 +184,6 @@ class Outputs(TypedDict):
 
 
 type RunResult = _RunResult[PublishedDetails, Outputs]
-
-
-class RunArguments(TypedDict, total=False):
-    model: ModelId
-    image_path: str | PathLike[str]
-    weights_path: str | PathLike[str]
-    output_dir: str | PathLike[str]
-    segment_all: bool
-    classes: str | Sequence[str] | Sequence[int] | None
-    previous_logits_path: str | PathLike[str] | None
-    points: Sequence[Sequence[float]] | None
-    point_labels: Sequence[int] | None
-    point_start: int
-    interactive: bool
-    overwrite: bool
-    modality: Modality | None
-    precision: Precision
-    restoration: Restoration
 
 
 class SlidingWindowCall(Protocol):
