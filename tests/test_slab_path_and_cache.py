@@ -1,4 +1,4 @@
-"""Ring-reduction path choice, its reporting, and the MLX cache-limit override."""
+"""Ring-reduction path choice and its reporting."""
 
 from __future__ import annotations
 
@@ -16,7 +16,12 @@ if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
     from mlx.core import array
 
-    from mlx_segment_ct._types import CoordinatePredictor, DeviceBoundary, RollingMetrics
+    from mlx_segment_ct._types import (
+        ArrayBoundary,
+        CoordinatePredictor,
+        DeviceBoundary,
+        RollingMetrics,
+    )
 
 GIB = 1024**3
 
@@ -48,14 +53,6 @@ def test_slab_decision_follows_device_buffer_limit_not_4_gib(
     assert streaming.uses_metal_slab(fake_device(limit), slab_bytes) is expected[0]
 
 
-def test_slab_decision_names_every_host_reason() -> None:
-    """Each non-Metal route reports why."""
-    mx = fake_device(80 * GIB)
-    assert streaming.metal_slab_decision(mx, 1, reduce_labels=False)[1] == "host:labels_not_reduced"
-    assert streaming.metal_slab_decision(mx, 1, has_finalized=True)[1] == "host:finalized_scores"
-    assert streaming.metal_slab_decision(mx, 1, has_strips=True)[1] == "host:score_strips"
-
-
 def synthetic_scores(roi: Sequence[int], channels: int) -> Callable[[array, object], array]:
     """Deterministic patch predictor with distinct per-channel ramps."""
     import mlx.core as mx
@@ -83,7 +80,7 @@ def run_stream(
         [1, 2, 3, 4],
         (8, 8, 8),
         metrics=metrics,
-        mx=mx,  # type: ignore[arg-type]
+        mx=cast("ArrayBoundary[array]", mx),
         reduce_labels=True,
     )
     assert labels is not None

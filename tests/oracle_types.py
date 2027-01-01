@@ -63,7 +63,6 @@ class FixtureMetadata(TypedDict):
     weight_seed: NotRequired[int]
     cases: NotRequired[dict[str, CaseMetadata]]
     requests: NotRequired[list[list[str] | list[int]]]
-    sizes: NotRequired[list[int]]
 
 
 class GraphMetadata(TypedDict):
@@ -215,22 +214,10 @@ class RequestsMetadata(TypedDict):
     requests: list[list[int] | list[str]]
 
 
-class GridMetadata(TypedDict):
-    """Describe a recording that stores normalized grid axis sizes."""
-
-    sizes: list[int]
-
-
 class CasesMetadata(TypedDict):
     """Describe a recording whose metadata maps case names to their details."""
 
     cases: dict[str, CaseMetadata]
-
-
-class GeometryMetadata(TypedDict):
-    """Describe the class ids recorded for one geometry case."""
-
-    class_ids: list[int]
 
 
 class SeededGraphMetadata(TypedDict):
